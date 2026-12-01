@@ -1445,6 +1445,7 @@ def create_run_4x_script(
     alps_setup: cscs.AlpsSetup,
     scratch_path: Union[str, Path],
     mode: Union[RunMode, str] = RunMode.RUN,
+    job_name: Optional[str] = None,
     overwrite: bool = False,
     jobreport_path: Optional[str] = None,
 ) -> cscs.SlurmJob:
@@ -1491,10 +1492,13 @@ def create_run_4x_script(
         jobreport_path=jobreport_path,
     )
 
+    if job_name is None:
+        job_name = f"{run_mode}_microhh_{ncases}x"
+
     if not master_job_file.exists() or overwrite:
         slurm_job = alps_setup.create_sbatch_script(
             commands=commands,
-            job_name=f"{run_mode}_microhh_{ncases}x",
+            job_name=job_name,
             file_path=master_job_file,
             scratch_path=scratch_path,
         )
