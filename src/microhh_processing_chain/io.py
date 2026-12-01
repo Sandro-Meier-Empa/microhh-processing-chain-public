@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional, Union, cast
 
 import microhhpy  # pyright: ignore[reportMissingImports]
+import numpy as np
 import pandas as pd
 import xarray as xr
 
@@ -92,6 +93,74 @@ def open_statistics(case: "Case") -> xr.DataTree:
         >>> root = tree.dataset
     """
     return xr.open_datatree(case.statistics_file_path, decode_times=False)
+
+
+def statistics_file_paths(case: "Case", group: str = "default") -> list[Path]:
+    """Return the statistics files of every leg of a run, in time order.
+
+    MicroHH starts a new ``<name>.<group>.<starttime>.nc`` at every restart,
+    and :attr:`Case.statistics_file_path` names only the leg of the current
+    ``[time] starttime``.
+
+    Args:
+        case: :class:`Case` containing the output directory.
+        group: Statistics mask in the file name, e.g. ``"default"``.
+
+    Returns:
+        Paths sorted by the start time in the file name; empty if there are
+        none.
+    """
+    pattern = re.compile(rf"^{re.escape(case.name)}\.{re.escape(group)}\.(\d+)\.nc$")
+    found = []
+    for path in Path(case.directory).iterdir():
+        match = pattern.match(path.name)
+        if match:
+            found.append((int(match.group(1)), path))
+    return [path for _, path in sorted(found)]
+
+
+def open_statistics_profiles(case: "Case", group: str = "default") -> xr.Dataset:
+    """Open one statistics group across every leg of a restarted run.
+
+    The legs are concatenated along ``time``. Where two legs hold the same
+    time, the sample of the later leg is kept.
+
+    Args:
+        case: :class:`Case` containing the output directory.
+        group: Statistics mask in the file name and NetCDF group to read.
+
+    Returns:
+        Dataset of the group with the root coordinates (``time``, ``z``, ...)
+        and strictly increasing ``time`` in model seconds.
+
+    Raises:
+        FileNotFoundError: If the case directory holds no statistics file of
+            the group.
+    """
+    paths = statistics_file_paths(case, group)
+    if not paths:
+        raise FileNotFoundError(
+            f"No statistics files '{case.name}.{group}.*.nc' in {case.directory}."
+        )
+    legs = [
+        xr.open_datatree(path, decode_times=False)[f"/{group}"].to_dataset()
+        for path in paths
+    ]
+    if len(legs) == 1:
+        return legs[0]
+    combined = xr.concat(
+        legs,
+        dim="time",
+        data_vars="minimal",
+        coords="minimal",
+        compat="override",
+        join="override",
+    )
+    times = np.asarray(combined["time"].values)
+    # Later legs come last; keep the last occurrence of a repeated time.
+    _, first_in_reversed = np.unique(times[::-1], return_index=True)
+    keep = np.sort(times.size - 1 - first_in_reversed)
+    return combined.isel(time=keep).sortby("time")
 
 
 def open_microhh_out(case: "Case") -> pd.DataFrame:
@@ -252,6 +321,8 @@ __all__ = [
     "open_microhh_nc",
     "open_microhh_out",
     "open_statistics",
+    "open_statistics_profiles",
     "parse_gpu_memory",
     "save_case_input",
+    "statistics_file_paths",
 ]

@@ -1,5 +1,32 @@
 # Changelog
 
+## 2026-12-01
+
+### Fixed
+
+- `export_plume_column()` and `sources.get_source_strength()` read
+  `[source] swvmr`, `swtimedep_strength` and `swtimedep_location` as booleans
+  when the `.ini` file spells them as text. A plume-library `.ini` with
+  `swvmr=False,False,...` stopped the export with `float('False')`, and the
+  source strengths were read as kmol s-1 because a non-empty string is truthy.
+  `PostProcessing` labels mixing ratios with the same parsing.
+- `export_plume_column()` reads the mean wind from the statistics files of
+  every leg of a restarted run. A restart rewrites `[time] starttime`, so only
+  the last leg was found and earlier snapshots had no wind.
+
+### Added
+
+- `Case.config_bool_list()` returns a boolean `.ini` value or list as a list
+  of booleans.
+- `io.statistics_file_paths()` lists the statistics files of every leg, and
+  `io.open_statistics_profiles()` opens one statistics group across them.
+
+### Changed
+
+- **Breaking:** `Case._config_bool()` is now the public `Case.config_bool()`.
+  It raises `ValueError` for a text value that is no boolean spelling instead
+  of reading it as `False`.
+
 ## 2026-11-23
 
 ### Added

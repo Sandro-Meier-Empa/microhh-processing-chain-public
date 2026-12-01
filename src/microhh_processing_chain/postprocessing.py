@@ -669,7 +669,7 @@ class PostProcessing:
         if self.case.config["source"]["swsource"] == "3d":
             swvmr = False
         else:
-            swvmr = np.all(self.case.config["source"]["swvmr"])
+            swvmr = all(self.case.config_bool_list("source", "swvmr"))
 
         if swvmr:
             unit = "mol mol-1"

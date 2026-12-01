@@ -32,9 +32,7 @@ def get_source_strength(
     Returns:
         Source strengths in the desired unit.
     """
-    swtimedep_strength = case.config["source"]["swtimedep_strength"]
-
-    if swtimedep_strength:
+    if case.config_bool("source", "swtimedep_strength", False):
         source_strength_arr = _get_dynamic_source_strength(case, time_s=time_s)
     else:
         source_strength_arr = np.array(case.config["source"]["strength"])
@@ -118,7 +116,7 @@ def _get_dynamic_source_strength(
 
 def _get_emission_units(case: init.Case) -> tuple[np.ndarray, np.ndarray]:
     """Return source-strength units and gas masses from source settings."""
-    swvmr_list = case.config["source"]["swvmr"]
+    swvmr_list = np.asarray(case.config_bool_list("source", "swvmr"), dtype=bool)
     sourcelist_list = case.config["source"]["sourcelist"]
 
     from_unit = np.where(swvmr_list, "kmol/s", "kg/s")

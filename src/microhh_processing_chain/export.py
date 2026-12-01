@@ -141,13 +141,13 @@ def export_plume_column(
     )
     dataset = convert_microhh_timestep_to_date(dataset, start_timestamp)
 
-    timedep_location = bool(case.config["source"].get("swtimedep_location", False))
+    timedep_location = case.config_bool("source", "swtimedep_location", False)
     if timedep_location:
         source_settings.update(
             _timedep_source_position(case, source_index, model_seconds)
         )
 
-    timedep = bool(case.config["source"]["swtimedep_strength"])
+    timedep = case.config_bool("source", "swtimedep_strength", False)
     rates = _emission_rates(case, model_seconds, source_index, timedep)
     dataset["emission_rate"] = (
         "time",
@@ -166,7 +166,7 @@ def export_plume_column(
         wind_u, wind_v = _mean_wind(case, model_seconds, height)
         dataset["wind_u"] = ("time", wind_u.values, wind_u.attrs)
         dataset["wind_v"] = ("time", wind_v.values, wind_v.attrs)
-        source_files.append(case.statistics_file_path.name)
+        source_files.extend(path.name for path in io.statistics_file_paths(case))
 
     dx, dy = _grid_spacing(case, dataset)
     dataset.attrs = _plume_column_attrs(
@@ -251,7 +251,14 @@ def _source_settings(
             )
         return float(values[source_index])
 
-    if bool(value("swvmr")):
+    # MicroHH broadcasts a single value to every source (source.cxx).
+    swvmr = case.config_bool_list("source", "swvmr")
+    if len(swvmr) not in (1, len(sourcelist)):
+        raise ValueError(
+            f"'[source] swvmr' has {len(swvmr)} values but sourcelist has "
+            f"{len(sourcelist)} entries."
+        )
+    if swvmr[source_index if len(swvmr) > 1 else 0]:
         raise ValueError(
             f"Source {source_index} emits a volume mixing ratio (swvmr=1), so "
             f"'{tracer}_path' is not a mass column in {COLUMN_UNITS}."
@@ -535,16 +542,18 @@ def _mean_wind(
 ) -> tuple[xr.DataArray, xr.DataArray]:
     """Return the horizontal-mean wind at ``height`` for each snapshot.
 
-    The ``/default/u`` and ``/default/v`` profiles of the statistics file are
+    The ``/default/u`` and ``/default/v`` profiles of the statistics files are
     interpolated linearly in height and the nearest statistics sample within
-    one sampling interval is used for each snapshot.
+    one sampling interval is used for each snapshot. A restarted run has one
+    statistics file per leg; all of them are read.
     """
-    if not case.statistics_file_path.exists():
+    try:
+        profiles = io.open_statistics_profiles(case)
+    except FileNotFoundError as error:
         raise FileNotFoundError(
-            f"Statistics file {case.statistics_file_path} is required for the "
-            "mean wind; pass include_wind=False to skip it."
-        )
-    profiles = io.open_statistics(case)["/default"].dataset
+            f"{error} They are required for the mean wind; pass "
+            "include_wind=False to skip it."
+        ) from error
     z = np.asarray(profiles["z"].values, dtype=float)
     if not z.min() <= height <= z.max():
         raise ValueError(
