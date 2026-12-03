@@ -283,7 +283,7 @@ class PreProcessing:
         Notes:
             Validation preserves the existing GPU setup behavior and may normalize
             ``npx`` and ``npy`` in the INI file when MPI is disabled. It must run
-            before :meth:`copy_required_files` and :meth:`create_run_script`,
+            before :meth:`stage_required_files` and :meth:`create_run_script`,
             because both rely on the normalized INI file.
 
             A missing ``[master] wallclocklimit`` is set to the Slurm run time
@@ -298,23 +298,32 @@ class PreProcessing:
         self._check_ini_setup_valid()
         self._validated = True
 
-    def copy_required_files(
+    def stage_required_files(
         self,
         restart_case: Optional[init.Case] = None,
         restart_time: Optional[int] = None,
+        link_restart_files: bool = False,
     ) -> None:
-        """Copy and verify the files required to run the simulation.
+        """Stage and verify the files required to run the simulation.
+
+        The MicroHH executable is always copied. The restart files of a restart
+        simulation are copied or, with ``link_restart_files``, symbolically
+        linked (see :meth:`stage_restart_files`).
 
         Args:
-            restart_case: :class:`init.Case` from which restart files are copied.
-            restart_time: Time in seconds identifying the restart files to copy.
+            restart_case: :class:`init.Case` from which restart files are staged.
+            restart_time: Time in seconds identifying the restart files to stage.
+            link_restart_files: Link the restart files instead of copying them.
+                The links point into ``restart_case``, which must stay in place
+                until the simulation has read them at its start.
 
         Raises:
             RuntimeError: If :meth:`validate` has not been called yet.
-            ValueError: If only one restart argument is provided.
-            FileNotFoundError: If a required core case file is missing after copying.
+            ValueError: If only one restart argument is provided, or if
+                ``link_restart_files`` is set without a restart.
+            FileNotFoundError: If a required core case file is missing after staging.
         """
-        self._require_validation("copy_required_files")
+        self._require_validation("stage_required_files")
 
         has_restart_case = restart_case is not None
         has_restart_time = restart_time is not None
@@ -323,17 +332,22 @@ class PreProcessing:
                 "'restart_case' and 'restart_time' must either both be provided "
                 "or both be omitted."
             )
+        if link_restart_files and not has_restart_case:
+            raise ValueError(
+                "'link_restart_files' needs 'restart_case' and 'restart_time'."
+            )
 
         self._copy_executable()
 
         if restart_case is not None and restart_time is not None:
             restart_str = self.get_restart_str(restart_time)
-            self.copy_restart_files(
+            self.stage_restart_files(
                 origin=restart_case.directory,
                 timestr=restart_str,
+                link=link_restart_files,
             )
             # Remember the restart so that `create_run_script` skips the "init"
-            # phase, which would overwrite the restart fields just copied.
+            # phase, which would overwrite the restart fields just staged.
             self._restart_time = restart_time
 
         self._check_required_files()
@@ -497,8 +511,8 @@ class PreProcessing:
         Args:
             overwrite: Whether to overwrite an existing sbatch script.
             mode: Run mode passed to MicroHH. When omitted, the mode follows the
-                preparation: :data:`RunMode.RERUN` if :meth:`copy_required_files`
-                copied restart files, :data:`RunMode.RUN` otherwise. :data:`RunMode.RUN`
+                preparation: :data:`RunMode.RERUN` if :meth:`stage_required_files`
+                staged restart files, :data:`RunMode.RUN` otherwise. :data:`RunMode.RUN`
                 runs the ``init`` phase, which rewrites the restart fields, so a
                 restart simulation must not use it.
 
@@ -1165,38 +1179,64 @@ class PreProcessing:
         """Copy MicroHH executable to scratch."""
         shutil.copy(self.microhh_executable_path, self.case.scratch_path)
 
-    def copy_restart_files(self, origin: Union[str, Path], timestr: str) -> None:
-        """Copy MicroHH restart files to scratch.
+    def stage_restart_files(
+        self, origin: Union[str, Path], timestr: str, link: bool = False
+    ) -> None:
+        """Copy or symbolically link MicroHH restart files into the case directory.
 
-        The .ini and input.nc files are already copied when creating the case using
-        :func:`init.initialise_case`.
+        Staged are the time-independent base files (grid, FFTW plan, base state,
+        reference density) and every restart field ``<field>.<timestr>`` of
+        ``origin``. Cross-sections and other outputs that end in the same time
+        string (``u.xy.00010.<timestr>``) are not restart files and are left out.
+        The .ini and input.nc files are already copied when creating the case
+        using :func:`init.initialise_case`.
+
+        Linking saves the copy of the full 3D fields. MicroHH only reads the
+        restart files at its start: it never saves at the first iteration and
+        creates every output file exclusively, so a run cannot write through a
+        link into ``origin``. The links are absolute and point at the resolved
+        file, also when ``origin`` holds links itself.
+
+        A file or link that exists in the case directory already, including a
+        dangling link, is kept and not written through.
+
+        Args:
+            origin: Case directory of the simulation that wrote the restart files.
+            timestr: 7-digit time string of the restart files, see
+                :meth:`get_restart_str`.
+            link: Link the files instead of copying them.
         """
         origin = Path(origin)
 
-        file_patterns = [
-            "grid.0000000",
-            "fftwplan.0000000",
-            "thermo_basestate.0000000",
-            "rhoref.0000000",
-            f"*.{timestr}",
+        restart_files = [
+            origin / name
+            for name in (
+                "grid.0000000",
+                "fftwplan.0000000",
+                "thermo_basestate.0000000",
+                "rhoref.0000000",
+            )
+            if (origin / name).is_file()
         ]
-
-        restart_files = []
-        for pattern in file_patterns:
-            restart_files.extend(origin.glob(pattern))
+        restart_files += sorted(
+            file
+            for file in origin.glob(f"*.{timestr}")
+            if file.is_file() and file.name.count(".") == 1
+        )
 
         for file in restart_files:
-            # check if file exists in target directory
             target_file = Path(self.case.scratch_path, file.name)
-            if target_file.exists():
+            # exists() is False for a dangling link, which a copy would follow
+            if target_file.exists() or target_file.is_symlink():
                 logger.info(
-                    "Restart file %s already exists in scratch directory. "
-                    "Skipping copy.",
+                    "Restart file %s already exists in the case directory. "
+                    "Skipping it.",
                     target_file,
                 )
-                continue
+            elif link:
+                target_file.symlink_to(file.resolve())
             else:
-                shutil.copy(file, self.case.scratch_path)
+                shutil.copy(file, target_file)
 
     def get_restart_str(self, endtime: int) -> str:
         """Get endtime string used for restart files."""

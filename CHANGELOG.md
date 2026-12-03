@@ -1,5 +1,30 @@
 # Changelog
 
+## 2026-12-03
+
+### Added
+
+- `PreProcessing.stage_required_files(..., link_restart_files=True)` and
+  `PreProcessing.stage_restart_files(..., link=True)` symbolically link the
+  restart files of the parent case instead of copying them, which saves the
+  copy of the full 3D fields. The links are absolute and point at the resolved
+  files. MicroHH never saves at the first iteration and creates its output
+  files exclusively, so a run cannot write through a link into the parent.
+
+### Changed
+
+- **Breaking:** `PreProcessing.copy_required_files()` is renamed to
+  `stage_required_files()` and `copy_restart_files()` to
+  `stage_restart_files()`, because they can now link instead of copy.
+- Restart staging takes only the restart fields `<field>.<time>` and the base
+  files (`grid`, `fftwplan`, `thermo_basestate`, `rhoref`). Cross-sections at
+  the restart time (`u.xy.00010.<time>`) are no longer copied.
+
+### Fixed
+
+- Restart staging keeps a dangling symbolic link in the case directory. Before,
+  the copy followed it and wrote the file at the link's target.
+
 ## 2026-12-01
 
 ### Fixed

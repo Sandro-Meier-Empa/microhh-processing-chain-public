@@ -295,3 +295,118 @@ def test_zero_restart_fields_use_iotimeprec(tmp_path: Path) -> None:
     written = pre.write_zero_restart_fields(case, 60, scalars=["a"])
 
     assert [path.name for path in written] == ["a.0000600", "a_gradbot.0000600"]
+
+
+_BASE_FILES = [
+    "grid.0000000",
+    "fftwplan.0000000",
+    "thermo_basestate.0000000",
+    "rhoref.0000000",
+]
+
+
+def _make_parent(tmp_path: Path) -> Path:
+    """Create a parent case directory with restart files at 60 s and other output."""
+    parent = tmp_path / "parent"
+    parent.mkdir()
+    names = [
+        *_BASE_FILES,
+        "u.0000060",
+        "th_gradbot.0000060",
+        # not restart files: a cross-section at the restart time, a later restart
+        "u.xy.00010.0000060",
+        "u.0000120",
+    ]
+    for index, name in enumerate(names):
+        (parent / name).write_bytes(bytes([index + 1]) * 8)
+    return parent
+
+
+def _make_restart_preprocessing(tmp_path: Path) -> pre.PreProcessing:
+    """Create a pre-processing object for an empty restart case."""
+    case = _make_case(tmp_path)
+    executable = tmp_path / "microhh"
+    executable.write_bytes(b"")
+    return pre.PreProcessing(
+        case, _make_setup("01:00:00"), microhh_executable_path=executable
+    )
+
+
+_STAGED = sorted([*_BASE_FILES, "th_gradbot.0000060", "u.0000060"])
+
+
+def test_restart_files_are_linked(tmp_path: Path) -> None:
+    parent = _make_parent(tmp_path)
+    before = {path.name: path.read_bytes() for path in parent.iterdir()}
+    pre_processing = _make_restart_preprocessing(tmp_path)
+    directory = Path(pre_processing.case.directory)
+
+    pre_processing.stage_restart_files(parent, "0000060", link=True)
+
+    staged = sorted(path.name for path in directory.iterdir() if path.is_symlink())
+    assert staged == _STAGED
+    for name in staged:
+        link = directory / name
+        assert link.readlink() == (parent / name).resolve()
+        assert link.read_bytes() == before[name]
+    assert {path.name: path.read_bytes() for path in parent.iterdir()} == before
+
+
+def test_restart_link_targets_the_resolved_file(tmp_path: Path) -> None:
+    # The parent is itself a restart whose field u is a link into its own parent
+    parent = _make_parent(tmp_path)
+    original = tmp_path / "u_original"
+    (parent / "u.0000060").rename(original)
+    (parent / "u.0000060").symlink_to(original)
+    pre_processing = _make_restart_preprocessing(tmp_path)
+
+    pre_processing.stage_restart_files(parent, "0000060", link=True)
+
+    link = Path(pre_processing.case.directory) / "u.0000060"
+    assert link.readlink() == original.resolve()
+
+
+def test_restart_files_are_copied(tmp_path: Path) -> None:
+    parent = _make_parent(tmp_path)
+    pre_processing = _make_restart_preprocessing(tmp_path)
+    directory = Path(pre_processing.case.directory)
+
+    pre_processing.stage_restart_files(parent, "0000060")
+
+    staged = sorted(
+        path.name
+        for path in directory.iterdir()
+        if path.name != "test.ini" and not path.is_symlink()
+    )
+    assert staged == _STAGED
+    for name in staged:
+        assert (directory / name).read_bytes() == (parent / name).read_bytes()
+
+
+@pytest.mark.parametrize("link", [False, True])
+def test_existing_restart_files_are_kept(tmp_path: Path, link: bool) -> None:
+    parent = _make_parent(tmp_path)
+    pre_processing = _make_restart_preprocessing(tmp_path)
+    directory = Path(pre_processing.case.directory)
+    (directory / "u.0000060").write_bytes(b"\x09")
+    # A dangling link must not be followed: copying through it would create
+    # the file it points at
+    missing = tmp_path / "elsewhere" / "th_gradbot.0000060"
+    (directory / "th_gradbot.0000060").symlink_to(missing)
+
+    pre_processing.stage_restart_files(parent, "0000060", link=link)
+
+    assert not (directory / "u.0000060").is_symlink()
+    assert (directory / "u.0000060").read_bytes() == b"\x09"
+    assert (directory / "th_gradbot.0000060").readlink() == missing
+    assert not missing.exists()
+    assert (directory / "grid.0000000").exists()
+
+
+def test_linking_without_restart_raises(tmp_path: Path) -> None:
+    pre_processing = _make_restart_preprocessing(tmp_path)
+    # validate() checks the remote build over ssh; it is not under test here
+    pre_processing._validated = True
+
+    with pytest.raises(ValueError, match="link_restart_files"):
+        pre_processing.stage_required_files(link_restart_files=True)
