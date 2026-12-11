@@ -68,10 +68,15 @@ analysis.
   the existing test patterns. Prefer small synthetic data; anything that needs
   real or external data must skip cleanly when it is absent.
 - Run `python -m pytest` before finishing and report failures honestly.
-- Run `pre-commit run --all-files` before finishing and fix every Ruff (and
-  Pyright, where configured) finding at its root cause. Do not silence
-  findings with `# noqa`, `# type: ignore`, `# pyright: ignore`, or new
-  excludes or ignore rules in the config.
+- Pre-commit is part of the tests. Every test run is `python -m pytest`
+  followed by `pre-commit run --all-files`, and a change is not done until
+  every hook in `.pre-commit-config.yaml` passes with no errors or warnings.
+  Auto-fixing hooks modify files, so re-run until the run is clean.
+- Fix every pre-commit error and warning at its root cause. Never ignore,
+  skip or silence one: no `# noqa`, `# type: ignore`, `# pyright: ignore`,
+  `# codespell:ignore`, new `.codespellignore` entries, new excludes, ignore
+  rules or lowered severities in the config, and no `SKIP=` or `--no-verify`.
+  If a finding seems wrong, ask the user instead of suppressing it.
 
 ## Notebooks And Data
 
