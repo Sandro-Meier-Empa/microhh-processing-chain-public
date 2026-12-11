@@ -4,19 +4,22 @@
 
 ### Changed
 
-- The package no longer depends on `microhh_py` from the MicroHH fork, so it
-  works with any MicroHH branch. The namelist, grid and binary-to-NetCDF tools
-  it used now live in `microhh_processing_chain.microhh_tools`,
-  `cross_to_nc` and `convert_3d_to_nc`. The classes are renamed:
-  `Read_namelist` -> `Namelist`, `Read_grid` -> `Grid`,
-  `Read_binary` -> `BinaryReader`, `Create_ncfile` -> `NcFileWriter`. A missing
-  namelist group raises `KeyError` instead of `RuntimeError`.
-  `scripts/dev/setup_repos.sh` no longer clones the MicroHH fork.
+- The package no longer depends on `microhh_py` from a MicroHH checkout, so it
+  works with any MicroHH branch. The parts it used now live in two modules:
+  - `namelist.Namelist` (was `microhh_tools.Read_namelist`) reads, edits and
+    writes `.ini` files. A missing group raises `KeyError` instead of
+    `RuntimeError`.
+  - `binary_output` holds `Grid` (was `Read_grid`), `BinaryReader` (was
+    `Read_binary`) and `get_cross_indices`, plus
+    `convert_3d_fields()` and `convert_cross_sections()`, which replace the
+    `run_conversion()` functions of `3d_to_nc.py` and `cross_to_nc.py`. They
+    take `directory` and `ini_file` first, use `start_time`, `end_time` and
+    `sample_time`, accept a `Precision`, never change the working directory
+    of the Python process, and log progress instead of printing it.
+
+  `scripts/dev/setup_repos.sh` no longer clones MicroHH.
 - The licence changes from LGPLv3 to GPLv3, because the MicroHH code now
   included in the package is GPLv3.
-- `cross_to_nc.run_conversion()` and `convert_3d_to_nc.run_conversion()` no
-  longer change the working directory of the Python process. Progress messages
-  go to the module logger instead of stdout.
 
 - `PostProcessing.archive_case_on_store()` and `move_pattern_to_store()`
   compare every copy on store byte by byte with its original on scratch, and

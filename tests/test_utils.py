@@ -5,8 +5,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from microhh_processing_chain import microhh_tools as mht
 from microhh_processing_chain import utils
+from microhh_processing_chain.namelist import Namelist
 
 
 def test_small_strength_is_not_rounded_to_zero() -> None:
@@ -48,7 +48,7 @@ def test_strength_survives_ini_round_trip(tmp_path: Path) -> None:
 
     ini_file.write_text("[source]\nstrength=0\n")
 
-    namelist = mht.Namelist(ini_file)
+    namelist = Namelist(ini_file)
     namelist.set_value(
         group="source",
         variable="strength",
@@ -56,7 +56,7 @@ def test_strength_survives_ini_round_trip(tmp_path: Path) -> None:
     )
     namelist.save(ini_file, allow_overwrite=True)
 
-    read_back = np.atleast_1d(mht.Namelist(ini_file)["source"]["strength"])
+    read_back = np.atleast_1d(Namelist(ini_file)["source"]["strength"])
 
     np.testing.assert_allclose(read_back, strengths, rtol=1e-3)
     assert np.all(read_back > 0)

@@ -135,7 +135,7 @@ def to_comma_separated_list(
     source strengths in kg s-1 are never rounded to zero. Float precision
     artifacts are hidden (e.g. 209.20000000000002 -> 209.2, float32 0.1 -> 0.1).
     Very small or large values are written in exponent notation (e.g.
-    2.5e-05), which both MicroHH and :class:`microhh_tools.Namelist` parse.
+    2.5e-05), which both MicroHH and :class:`namelist.Namelist` parse.
 
     Args:
         lst: List or array of items to convert.

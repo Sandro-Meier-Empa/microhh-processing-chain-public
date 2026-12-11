@@ -9,8 +9,8 @@ import numpy as np
 import pytest
 
 import microhh_processing_chain.initialisation as init
-from microhh_processing_chain import microhh_tools as mht
 from microhh_processing_chain import preprocessing as pre
+from microhh_processing_chain.namelist import Namelist
 
 _LOGGER_NAME = "microhh_processing_chain.preprocessing"
 
@@ -63,7 +63,7 @@ def test_missing_wallclock_limit_is_set_from_slurm_run_time(
 
     expected = 12000.0 / 3600.0
     assert case.config["master"]["wallclocklimit"] == expected
-    on_disk = mht.Namelist(case.ini_file_path)
+    on_disk = Namelist(case.ini_file_path)
     assert on_disk["master"]["wallclocklimit"] == expected
     assert on_disk["master"]["npx"] == 1
     assert on_disk["time"]["endtime"] == 3600

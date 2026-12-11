@@ -23,8 +23,7 @@ import microhh_processing_chain.initialisation as init
 import microhh_processing_chain.io as io
 import microhh_processing_chain.sources as src
 import microhh_processing_chain.thermodynamics as thermodynamics
-from microhh_processing_chain import convert_3d_to_nc, cross_to_nc, utils
-from microhh_processing_chain import microhh_tools as mht
+from microhh_processing_chain import binary_output, utils
 from microhh_processing_chain.constants import GAS_MOLAR_MASS
 from microhh_processing_chain.enums import Precision
 
@@ -440,16 +439,14 @@ class PostProcessing:
         variables = np.atleast_1d(variables).tolist()
 
         if variables:
-            convert_3d_to_nc.run_conversion(
-                filename=f"{self.case.name}.ini",
+            binary_output.convert_3d_fields(
                 directory=self.case.directory,
+                ini_file=f"{self.case.name}.ini",
                 variables=variables,
-                precision=(
-                    precision.value if isinstance(precision, Precision) else precision
-                ),
-                starttime=start_time,
-                endtime=end_time,
-                sampletime=sample_time,
+                precision=precision,
+                start_time=start_time,
+                end_time=end_time,
+                sample_time=sample_time,
                 nprocs=1 if nprocs is None else nprocs,
                 overwrite=overwrite,
             )
@@ -498,18 +495,16 @@ class PostProcessing:
         """
         variables_list = np.atleast_1d(variables).tolist()
         if variables_list:
-            cross_to_nc.run_conversion(
-                filename=f"{self.case.name}.ini",
+            binary_output.convert_cross_sections(
                 directory=self.case.directory,
-                modes=modes,
+                ini_file=f"{self.case.name}.ini",
                 variables=variables_list,
+                modes=modes,
                 indexes=indexes,
-                starttime=start_time,
-                endtime=end_time,
-                sampletime=sample_time,
-                precision=(
-                    precision.value if isinstance(precision, Precision) else precision
-                ),
+                precision=precision,
+                start_time=start_time,
+                end_time=end_time,
+                sample_time=sample_time,
                 nprocs=1 if nprocs is None else nprocs,
                 compression=compression,
                 order=order,
@@ -1290,7 +1285,7 @@ class PostProcessing:
         def get_dtype() -> np.dtype:
             """Return the floating-point dtype used by MicroHH binary output."""
             grid_file = self.case.directory / "grid.0000000"
-            return mht.Grid(itot, jtot, ktot, filename=grid_file).dtype
+            return binary_output.Grid(itot, jtot, ktot, filename=grid_file).dtype
 
         mass_dict: dict[str, object] = {"time": time_range}
         for i, scalar in enumerate(scalars):
