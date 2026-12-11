@@ -39,6 +39,12 @@
   scratch raises `FileExistsError` naming the differing paths. Before, it was
   skipped silently, so a stale or partly copied archive was kept. A store copy
   that matches is still skipped.
+- `wind.calculate_u_star()` works again with NumPy 2.4. Before, it always
+  raised `TypeError`, because `fsolve` passes the friction velocity as a
+  one-element array. `calculate_monin_obukhov_length()` returns infinity for
+  zero heat flux (neutral conditions) instead of dividing by zero.
+- The tutorial's `compare_ini` example and its "Georeference output" cell run
+  again. The latter defined no `lat`, `lon` or start date.
 
 ## 2026-12-03
 

@@ -709,7 +709,8 @@ def get_wind_profile(
         l_mo = calculate_monin_obukhov_length(u_star, t, h_turb_value)
 
     if stability_criterion == "Ri":
-        stability = _determine_stability_ri(float(np.nanmean(z) / l_mo))
+        # fsolve passes u_star, and hence l_mo, as a one-element array
+        stability = _determine_stability_ri(float(np.squeeze(np.nanmean(z) / l_mo)))
     else:
         stability = _determine_stability_mo(l_mo)
 
@@ -768,8 +769,11 @@ def calculate_monin_obukhov_length(
         g: Acceleration due to gravity.
 
     Returns:
-        float: Monin-Obukhov length [m].
+        float: Monin-Obukhov length [m], infinite for zero heat flux.
     """
+    if h_turb == 0:
+        # Neutral limit: no buoyancy production, so L -> infinity and z/L = 0.
+        return np.inf
     l_mo = -(u_star**3 * t0) / (kappa * g * h_turb)
     return l_mo
 
