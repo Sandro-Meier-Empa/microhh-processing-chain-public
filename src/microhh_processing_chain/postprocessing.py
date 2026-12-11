@@ -1,5 +1,6 @@
 """Post-processing utilities for MicroHH model output."""
 
+import filecmp
 import logging
 import re
 import shlex
@@ -32,6 +33,41 @@ from microhh_processing_chain.enums import Precision
 logger = logging.getLogger(__name__)
 
 XarrayData = TypeVar("XarrayData", xr.Dataset, xr.DataTree)
+
+
+def _find_mismatches(source: Path, target: Path) -> list[Path]:
+    """Return the paths whose content differs between two files or directories.
+
+    Files are compared byte by byte. Directories are compared recursively: a
+    file present on only one side counts as a mismatch.
+
+    Args:
+        source: Original file or directory.
+        target: Copy of ``source`` to check.
+
+    Returns:
+        Sorted paths, relative to ``source`` for directories and the file name
+        otherwise, that differ or exist on one side only. Empty if both match.
+    """
+    if source.is_dir() and target.is_dir():
+        source_files = {p.relative_to(source) for p in source.rglob("*") if p.is_file()}
+        target_files = {p.relative_to(target) for p in target.rglob("*") if p.is_file()}
+        mismatches = source_files ^ target_files
+        mismatches.update(
+            relative
+            for relative in source_files & target_files
+            if not filecmp.cmp(source / relative, target / relative, shallow=False)
+        )
+        return sorted(mismatches)
+
+    if (
+        source.is_file()
+        and target.is_file()
+        and filecmp.cmp(source, target, shallow=False)
+    ):
+        return []
+
+    return [Path(source.name)]
 
 
 def convert_microhh_grid_to_coords(
@@ -488,15 +524,23 @@ class PostProcessing:
         overwrite: bool = False,
         variables: Optional[Union[str, list]] = None,
     ) -> None:
-        """Move files used for running MicroHH to store for reproducibility.
+        """Copy files used for running MicroHH to store for reproducibility.
+
+        Every copied file is checked byte by byte against its original, and so
+        is every file that is already on store when ``overwrite`` is False.
 
         Args:
             store_path:
-                Path to the folder where the files should be moved to.
+                Path to the folder where the files should be copied to.
             overwrite:
                 Specify if existing files on 'store' should be overwritten.
             variables:
-                Names of the processed {var}.nc files to move.
+                Names of the processed {var}.nc files to copy.
+
+        Raises:
+            FileExistsError: A file already on store differs from the original
+                and ``overwrite`` is False.
+            OSError: A copy does not match its original.
         """
         store_path = Path(store_path) / self.case.full_name
 
@@ -537,15 +581,23 @@ class PostProcessing:
     def move_pattern_to_store(
         self, pattern: str, store_path: Union[str, Path], overwrite: bool = False
     ) -> None:
-        """Move files or folders with a certain pattern to store.
+        """Copy files or folders with a certain pattern to store.
+
+        Each copy is compared byte by byte with its original. A file or folder
+        that already exists on store is skipped if it matches the original.
 
         Args:
             pattern:
-                Pattern of files or folders which should be moved.
+                Pattern of files or folders which should be copied.
             store_path:
-                Path to the folder where the files or folders should be moved to.
+                Path to the folder where the files or folders should be copied to.
             overwrite:
                 Specify if existing files or folders should be overwritten.
+
+        Raises:
+            FileExistsError: A file or folder already on store differs from the
+                original and ``overwrite`` is False.
+            OSError: A copy does not match its original.
         """
         store_path = Path(store_path)
 
@@ -553,8 +605,17 @@ class PostProcessing:
             dest_item = store_path / item.name
 
             if dest_item.exists() and not overwrite:
+                mismatches = _find_mismatches(item, dest_item)
+                if mismatches:
+                    raise FileExistsError(
+                        f"'{dest_item}' already exists and differs from '{item}' "
+                        f"in: {', '.join(str(path) for path in mismatches)}. "
+                        "Pass overwrite=True to replace it."
+                    )
                 logger.info(
-                    "'%s' already exists in '%s'. Skipping.", item.name, store_path
+                    "'%s' is already archived in '%s' and matches. Skipping.",
+                    item.name,
+                    store_path,
                 )
                 continue
 
@@ -567,9 +628,18 @@ class PostProcessing:
             if item.is_dir():
                 shutil.copytree(item, dest_item)
             else:
-                shutil.copy(item, store_path)
+                shutil.copy(item, dest_item)
 
-            logger.info("Successfully copied '%s' to '%s'.", item.name, store_path)
+            mismatches = _find_mismatches(item, dest_item)
+            if mismatches:
+                raise OSError(
+                    f"Copy '{dest_item}' does not match '{item}' "
+                    f"in: {', '.join(str(path) for path in mismatches)}."
+                )
+
+            logger.info(
+                "Successfully copied and verified '%s' in '%s'.", item.name, store_path
+            )
 
     def zip_binary_files(
         self, file_pattern: str = "^.*", remove_files: bool = False

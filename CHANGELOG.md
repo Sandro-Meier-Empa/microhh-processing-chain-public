@@ -1,5 +1,22 @@
 # Changelog
 
+## 2026-12-11
+
+### Changed
+
+- `PostProcessing.archive_case_on_store()` and `move_pattern_to_store()`
+  compare every copy on store byte by byte with its original on scratch, and
+  every file inside a copied folder. A copy that does not match raises
+  `OSError`. Archiving now reads each file twice, so large NetCDF outputs take
+  longer to archive.
+
+### Fixed
+
+- With `overwrite=False`, a file or folder already on store that differs from
+  scratch raises `FileExistsError` naming the differing paths. Before, it was
+  skipped silently, so a stale or partly copied archive was kept. A store copy
+  that matches is still skipped.
+
 ## 2026-12-03
 
 ### Added
