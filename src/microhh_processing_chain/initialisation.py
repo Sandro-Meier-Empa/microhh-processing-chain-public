@@ -10,9 +10,9 @@ from pathlib import Path
 from typing import Optional, Union
 
 import cscs
-import microhh_py.microhh_tools as mht
 import pandas as pd
 
+from microhh_processing_chain import microhh_tools as mht
 from microhh_processing_chain import utils
 from microhh_processing_chain.enums import FileType, InitMethod
 from microhh_processing_chain.spatial import Domain
@@ -47,7 +47,7 @@ class Case:
         self._scratch_path: Optional[Path] = None
 
         # define attributes that will be set during initialisation
-        self._config: Optional[mht.Read_namelist] = None
+        self._config: Optional[mht.Namelist] = None
         self.job_id: Optional[int] = None
 
         return None
@@ -126,14 +126,14 @@ class Case:
         return Path(self.directory, f"{self.name}.default.{start_time:07d}.nc")
 
     @property
-    def config(self) -> mht.Read_namelist:
+    def config(self) -> mht.Namelist:
         """Get the configuration of the case from the INI file."""
         if self._config is None:
             raise RuntimeError("Config has not been loaded yet.")
         return self._config
 
     @config.setter
-    def config(self, value: mht.Read_namelist) -> None:
+    def config(self, value: mht.Namelist) -> None:
         """Set the loaded INI configuration."""
         self._config = value
 
@@ -314,7 +314,7 @@ class Case:
                 f"{self.method} is not available. "
                 "Use 'default', 'interactive' or 'rerun'."
             )
-        self.config = mht.Read_namelist(self.ini_file_path)
+        self.config = mht.Namelist(self.ini_file_path)
 
     def _get_job_id(self) -> Optional[int]:
         """Look for the job ID in the ``run_microhh*.out`` file.
@@ -511,7 +511,7 @@ class Case:
                     self.config.set_value(group=group, variable=variable, value=value)
 
         self.config.save(self.ini_file_path, allow_overwrite=overwrite)
-        self.config = mht.Read_namelist(self.ini_file_path)
+        self.config = mht.Namelist(self.ini_file_path)
 
     def open_mhh_in_vscode(self, filetype: Union[FileType, str]) -> None:
         """Open the specified file in VS Code.
@@ -1296,7 +1296,7 @@ def read_case(
             f".ini file for case '{case.name}' does not exist in {case.directory}."
         )
 
-    case.config = mht.Read_namelist(case.ini_file_path)
+    case.config = mht.Namelist(case.ini_file_path)
 
     return case
 

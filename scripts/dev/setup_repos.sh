@@ -46,7 +46,6 @@ clone_or_update () {
 # Clone repositories next to microhh-processing-chain.
 clone_or_update https://gitlab.empa.ch/abt503/general-tools/cscs.git cscs
 clone_or_update https://gitlab.com/empa503/remote-sensing/ddeq.git ddeq ddeq-gui-refactored
-clone_or_update https://github.com/Sandro-Meier-Empa/microhh.git microhh microhh-ch4
 clone_or_update https://github.com/microhh/microhhpy.git microhhpy
 clone_or_update https://gitlab.com/empa503/general-tools/u-cat.git u-cat ucat-bugfix
 clone_or_update https://github.com/LS2D/LS2D LS2D
@@ -55,7 +54,6 @@ clone_or_update https://github.com/LS2D/LS2D LS2D
 python -m pip install -e ./cscs
 python -m pip install -e ./ddeq
 python -m pip install -e ./LS2D
-python -m pip install -e ./microhh/microhh_py
 python -m pip install -e ./microhhpy
 python -m pip install -e ./u-cat
 

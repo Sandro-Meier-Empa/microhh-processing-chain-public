@@ -24,8 +24,12 @@ analysis.
 - Install the package in editable mode with `pip install -e .`.
 - Development extras are declared in `pyproject.toml` under `dev`.
 - Some workflows depend on local companion packages listed in `README.md` and
-  `scripts/dev/requirements.txt`: `ddeq`, `u-cat`, `microhh_py`, and
+  `scripts/dev/requirements.txt`: `cscs`, `ddeq`, `LS2D`, `u-cat`, and
   `microhhpy`.
+- The MicroHH namelist, grid and binary-to-NetCDF tools (`microhh_tools.py`,
+  `cross_to_nc.py`, `convert_3d_to_nc.py`) are adapted from MicroHH's `python/`
+  folder and live in this package, so the chain does not depend on a specific
+  MicroHH branch. Keep their GPLv3 headers.
 - Use `./scripts/dev/setup_repos.sh` only when the active Python environment is
   ready and companion repositories should be cloned or updated next to this
   repository.

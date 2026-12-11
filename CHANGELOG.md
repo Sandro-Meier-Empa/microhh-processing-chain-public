@@ -4,6 +4,20 @@
 
 ### Changed
 
+- The package no longer depends on `microhh_py` from the MicroHH fork, so it
+  works with any MicroHH branch. The namelist, grid and binary-to-NetCDF tools
+  it used now live in `microhh_processing_chain.microhh_tools`,
+  `cross_to_nc` and `convert_3d_to_nc`. The classes are renamed:
+  `Read_namelist` -> `Namelist`, `Read_grid` -> `Grid`,
+  `Read_binary` -> `BinaryReader`, `Create_ncfile` -> `NcFileWriter`. A missing
+  namelist group raises `KeyError` instead of `RuntimeError`.
+  `scripts/dev/setup_repos.sh` no longer clones the MicroHH fork.
+- The licence changes from LGPLv3 to GPLv3, because the MicroHH code now
+  included in the package is GPLv3.
+- `cross_to_nc.run_conversion()` and `convert_3d_to_nc.run_conversion()` no
+  longer change the working directory of the Python process. Progress messages
+  go to the module logger instead of stdout.
+
 - `PostProcessing.archive_case_on_store()` and `move_pattern_to_store()`
   compare every copy on store byte by byte with its original on scratch, and
   every file inside a copied folder. A copy that does not match raises
@@ -12,6 +26,12 @@
 
 ### Fixed
 
+- `PostProcessing.create_3d_output(nprocs=...)` now uses at most `nprocs`
+  worker processes. Before, it started one process per variable regardless.
+- `PostProcessing.calculate_mass_budget(read_method="binary")` reads the grid
+  file from the case directory. Before, it only worked when the working
+  directory happened to be the case directory, for example after a
+  conversion had changed it.
 - With `overwrite=False`, a file or folder already on store that differs from
   scratch raises `FileExistsError` naming the differing paths. Before, it was
   skipped silently, so a stale or partly copied archive was kept. A store copy

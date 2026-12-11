@@ -11,9 +11,6 @@ from pathlib import Path
 from typing import Literal, Optional, TypeVar, Union, cast
 
 import cscs
-import microhh_py.convert_3d_to_nc as convert_3d_to_nc
-import microhh_py.cross_to_nc as cross_to_nc
-import microhh_py.microhh_tools as mht
 import netCDF4
 import numpy as np
 import pandas as pd
@@ -26,7 +23,8 @@ import microhh_processing_chain.initialisation as init
 import microhh_processing_chain.io as io
 import microhh_processing_chain.sources as src
 import microhh_processing_chain.thermodynamics as thermodynamics
-from microhh_processing_chain import utils
+from microhh_processing_chain import convert_3d_to_nc, cross_to_nc, utils
+from microhh_processing_chain import microhh_tools as mht
 from microhh_processing_chain.constants import GAS_MOLAR_MASS
 from microhh_processing_chain.enums import Precision
 
@@ -1289,14 +1287,10 @@ class PostProcessing:
             ds.close()
             return mass_array
 
-        def get_dtype() -> Union[type[np.float64], type[np.float32]]:
+        def get_dtype() -> np.dtype:
             """Return the floating-point dtype used by MicroHH binary output."""
-            grid = mht.Read_grid(itot, jtot, ktot)
-
-            if grid.prec == "d":
-                return np.float64
-            else:
-                return np.float32
+            grid_file = self.case.directory / "grid.0000000"
+            return mht.Grid(itot, jtot, ktot, filename=grid_file).dtype
 
         mass_dict: dict[str, object] = {"time": time_range}
         for i, scalar in enumerate(scalars):
