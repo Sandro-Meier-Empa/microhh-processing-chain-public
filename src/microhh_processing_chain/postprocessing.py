@@ -729,7 +729,7 @@ class PostProcessing:
             data:
                 MicroHH dataset to which the attributes and units should be assigned.
         """
-        if self.case.config["source"]["swsource"] == "3d":
+        if src.is_3d_source(self.case):
             swvmr = False
         else:
             swvmr = all(self.case.config_bool_list("source", "swvmr"))
@@ -938,8 +938,8 @@ class PostProcessing:
         Returns:
             Dataset with source information.
         """
-        source_list = np.atleast_1d(self.case.config["source"]["sourcelist"])
-        nr_sources = len(source_list)
+        parameters = src.source_parameters(self.case)
+        nr_sources = parameters.sizes["source"]
 
         source_names = (
             source_names
@@ -948,31 +948,20 @@ class PostProcessing:
         )
         source_labels = source_labels or source_names
 
-        sigma_x = np.array(self.case.config["source"]["sigma_x"])
-        sigma_y = np.array(self.case.config["source"]["sigma_y"])
-        source_diameter = np.maximum(sigma_x, sigma_y) * 4  # 4 sigma rule
+        sigma = np.fmax(parameters["sigma_x"].values, parameters["sigma_y"].values)
+        # 4 sigma rule; a 3D source on a single grid cell spans that cell.
+        cell_size = max(
+            self.case.config["grid"]["xsize"] / self.case.config["grid"]["itot"],
+            self.case.config["grid"]["ysize"] / self.case.config["grid"]["jtot"],
+        )
+        source_diameter = np.where(np.isnan(sigma), cell_size, 4 * sigma)
 
         data = {
             "lon": (["source"], np.atleast_1d(np.array(lon, dtype=float))),
             "lat": (["source"], np.atleast_1d(np.array(lat, dtype=float))),
-            "source_x0": (
-                ["source"],
-                np.atleast_1d(
-                    np.array(self.case.config["source"]["source_x0"], dtype=float)
-                ),
-            ),
-            "source_y0": (
-                ["source"],
-                np.atleast_1d(
-                    np.array(self.case.config["source"]["source_y0"], dtype=float)
-                ),
-            ),
-            "source_z0": (
-                ["source"],
-                np.atleast_1d(
-                    np.array(self.case.config["source"]["source_z0"], dtype=float)
-                ),
-            ),
+            "source_x0": (["source"], parameters["source_x0"].values),
+            "source_y0": (["source"], parameters["source_y0"].values),
+            "source_z0": (["source"], parameters["source_z0"].values),
             "label": (
                 ["source"],
                 np.atleast_1d(np.array(source_labels, dtype=object)),
@@ -1250,13 +1239,22 @@ class PostProcessing:
         dy = ysize / jtot
 
         scalars = np.atleast_1d(self.case.config["source"]["sourcelist"])
-        strength = np.atleast_1d(self.case.config["source"]["strength"])
 
         time_range = np.arange(
             0,
             int(self.case.config["time"]["endtime"] + 1),
             int(self.case.config["time"]["savetime"]),
         )
+
+        def prescribed_mass(index: int, scalar: str) -> np.ndarray:
+            """Return the mass of ``scalar`` emitted up to each output time [kg]."""
+            if src.is_3d_source(self.case):
+                # Several 3D sources can emit the same tracer.
+                emitting = src.source_parameters(self.case)["sourcelist"].values
+                masses = src.emitted_mass_3d(self.case, time_range)
+                return masses[emitting == scalar].sum(axis=0)
+            strength = np.atleast_1d(self.case.config["source"]["strength"])
+            return np.asarray(strength[index] * time_range)
 
         def read_mass_from_binary(scalar: str, time_range: np.ndarray) -> list[float]:
             """Read scalar mass from MicroHH binary files for each output time."""
@@ -1297,9 +1295,7 @@ class PostProcessing:
             else:
                 raise ValueError("Unknown read_method: choose 'binary' or 'netcdf'")
 
-            mass_dict[f"prescribed_{scalar}_mass"] = np.asarray(
-                strength[i] * time_range
-            )
+            mass_dict[f"prescribed_{scalar}_mass"] = prescribed_mass(i, scalar)
             mass_dict[f"simulated_{scalar}_mass"] = simulated_scalar
 
         return mass_dict

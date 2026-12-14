@@ -16,7 +16,7 @@ import pandas as pd
 import xarray as xr
 
 import microhh_processing_chain.initialisation as init
-from microhh_processing_chain import io, utils
+from microhh_processing_chain import emissions, io, utils
 from microhh_processing_chain.case_input import ensure_binary_precision
 from microhh_processing_chain.enums import RunMode
 
@@ -919,8 +919,18 @@ class PreProcessing:
         source_names = utils.object_to_list(
             self.case.config.get("source", "sourcelist", [])
         )
-        if _is_switch_active(self.case.config.get("source", "swheat", False)):
-            source_names.extend(("te", "qe"))
+        # source_3d.cxx reads the emitted mass flux "me" for both switches, the
+        # emission temperature "te" with swheat and humidity "qe" with swmoisture.
+        swheat = _is_switch_active(self.case.config.get("source", "swheat", False))
+        swmoisture = _is_switch_active(
+            self.case.config.get("source", "swmoisture", False)
+        )
+        if swheat or swmoisture:
+            source_names.append("me")
+        if swheat:
+            source_names.append("te")
+        if swmoisture:
+            source_names.append("qe")
         source_names = list(dict.fromkeys(source_names))
 
         if _is_switch_active(self.case.config.get("source", "swtimedep", False)):
@@ -1237,6 +1247,60 @@ class PreProcessing:
                 target_file.symlink_to(file.resolve())
             else:
                 shutil.copy(file, target_file)
+
+    def create_3d_emission(
+        self,
+        tracers: Sequence[str],
+        x0: Sequence[float],
+        y0: Sequence[float],
+        z0: Sequence[float],
+        strengths: Union[xr.Dataset, Sequence[float]],
+        sigma_x: Optional[Sequence[float]] = None,
+        sigma_y: Optional[Sequence[float]] = None,
+        sigma_z: Optional[Sequence[float]] = None,
+        loadtime: Optional[int] = None,
+        overwrite: bool = False,
+    ) -> None:
+        """Write 3D emission fields of tracer point sources and switch to them.
+
+        Writes the fields in the configured binary precision with
+        :func:`emissions.create_3d_emission` and updates the ``[source]`` group
+        of the ``.ini`` file to ``swsource=3d``. Needs the ``case_input.nc``
+        file, as the emission is normalised with its base-state density.
+
+        Args:
+            tracers: Tracer emitted by each source, e.g. ``["ch4"]``.
+            x0: x-position of each source in the LES frame [m].
+            y0: y-position of each source in the LES frame [m].
+            z0: Height of each source [m].
+            strengths: Constant emission of each source [kg s-1], or a
+                dataset from :func:`sources.create_strength_profiles` with
+                ``to_unit="kg/s"``.
+            sigma_x: Standard deviation of each Gaussian blob in x [m]. Without
+                sigmas every source emits into a single grid cell.
+            sigma_y: Standard deviation of each Gaussian blob in y [m].
+            sigma_z: Standard deviation of each Gaussian blob in z [m].
+            loadtime: Interval between time-dependent emission fields [s].
+            overwrite: Replace existing emission files of the tracers.
+        """
+        dtype = (
+            np.float64 if self.binary_precision is None else self.binary_precision.type
+        )
+        settings = emissions.create_3d_emission(
+            self.case,
+            tracers=tracers,
+            x0=x0,
+            y0=y0,
+            z0=z0,
+            strengths=strengths,
+            sigma_x=sigma_x,
+            sigma_y=sigma_y,
+            sigma_z=sigma_z,
+            loadtime=loadtime,
+            dtype=dtype,
+            overwrite=overwrite,
+        )
+        self.case.modify_ini(settings)
 
     def get_restart_str(self, endtime: int) -> str:
         """Get endtime string used for restart files."""

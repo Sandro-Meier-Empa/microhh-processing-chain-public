@@ -5,7 +5,7 @@ from functools import wraps
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional, Union, cast
 
-import microhhpy  # pyright: ignore[reportMissingImports]
+import microhhpy
 import numpy as np
 import pandas as pd
 import xarray as xr
@@ -274,7 +274,7 @@ def save_case_input(
         soil=soil,
         source=source,
         trajectories=trajectories,
-        output_dir=output_dir,
+        output_dir=str(output_dir),
     )
 
 

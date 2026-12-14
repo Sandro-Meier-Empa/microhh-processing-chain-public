@@ -410,3 +410,32 @@ def test_linking_without_restart_raises(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="link_restart_files"):
         pre_processing.stage_required_files(link_restart_files=True)
+
+
+@pytest.mark.parametrize(
+    ("switches", "expected"),
+    [
+        ([], ["ch4"]),
+        (["swheat=1"], ["ch4", "me", "te"]),
+        (["swmoisture=1"], ["ch4", "me", "qe"]),
+        (["swheat=1", "swmoisture=1"], ["ch4", "me", "te", "qe"]),
+    ],
+)
+def test_3d_source_check_requires_microhh_fields(
+    tmp_path: Path, switches: list[str], expected: list[str]
+) -> None:
+    pre_processing = _make_restart_preprocessing(tmp_path)
+    directory = Path(pre_processing.case.directory)
+    with pre_processing.case.ini_file_path.open("a") as ini:
+        ini.write("\n".join(["[source]", "swsource=3d", "sourcelist=ch4", *switches]))
+    pre_processing.case.config = Namelist(pre_processing.case.ini_file_path)
+
+    with pytest.raises(FileNotFoundError) as error:
+        pre_processing._check_3d_source_files()
+    assert str(error.value) == "Missing 3D emission file(s): " + ", ".join(
+        f"{name}_emission.0000000" for name in expected
+    )
+
+    for name in expected:
+        (directory / f"{name}_emission.0000000").touch()
+    pre_processing._check_3d_source_files()

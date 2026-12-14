@@ -10,7 +10,9 @@ from pathlib import Path
 from typing import Optional, Union
 
 import ls2d
-import microhhpy  # pyright: ignore[reportMissingImports]
+import microhhpy
+import microhhpy.constants
+import microhhpy.utils
 import numpy as np
 import pandas as pd
 import xarray as xr

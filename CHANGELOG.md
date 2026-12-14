@@ -2,6 +2,29 @@
 
 ## 2026-12-11
 
+### Added
+
+- `emissions.create_3d_emission()` and `PreProcessing.create_3d_emission()`
+  write the emission input of MicroHH's `[source] swsource=3d` for point
+  sources of passive tracers, as Gaussian blobs or single grid cells, built
+  with `microhhpy.chem.Emission_input`. Each source emits exactly its
+  strength, as the fields are normalised with the base-state density MicroHH
+  computes from the case's own initial profiles (`emissions.reference_density()`).
+  - Time-dependent strengths, for example from
+    `sources.create_strength_profiles(..., to_unit="kg/s")`, are written at the
+    multiples of `[source] loadtime` that MicroHH reads. A warning is logged
+    when MicroHH's interpolation between them changes the emitted mass by
+    more than 1%.
+  - Load times with identical strengths are hard links to one file, so an
+    on/off release needs only a few files on disk.
+  - The `PreProcessing` method writes the configured binary precision and
+    switches the `[source]` group of the `.ini` file to `swsource=3d`.
+- Source positions, extents and strengths of a 3D source case are written to
+  `{case.name}_source_3d.nc`. `sources.source_parameters()` returns them for
+  both Gaussian and 3D sources, so `PostProcessing.create_sources_dataset()`,
+  `calculate_mass_budget()`, `sources.get_source_strength()` and
+  `export.export_plume_column()` work for 3D source cases too.
+
 ### Changed
 
 - The package no longer depends on `microhh_py` from a MicroHH checkout, so it
@@ -43,6 +66,9 @@
   raised `TypeError`, because `fsolve` passes the friction velocity as a
   one-element array. `calculate_monin_obukhov_length()` returns infinity for
   zero heat flux (neutral conditions) instead of dividing by zero.
+- `PreProcessing` checks for the emission files that MicroHH reads for
+  `[source] swsource=3d`: `me` and `te` with `swheat`, `me` and `qe` with
+  `swmoisture`. Before, `swheat` required `te` and `qe`.
 - The tutorial's `compare_ini` example and its "Georeference output" cell run
   again. The latter defined no `lat`, `lon` or start date.
 
