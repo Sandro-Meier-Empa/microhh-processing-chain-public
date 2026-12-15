@@ -8,6 +8,7 @@ __all__ = [
     "__version__",
     "binary_output",
     "case_input",
+    "compatibility",
     "constants",
     "emissions",
     "enums",
@@ -31,6 +32,7 @@ __all__ = [
 from . import (
     binary_output,
     case_input,
+    compatibility,
     constants,
     emissions,
     enums,

@@ -16,7 +16,7 @@ import pandas as pd
 import xarray as xr
 
 import microhh_processing_chain.initialisation as init
-from microhh_processing_chain import emissions, io, utils
+from microhh_processing_chain import compatibility, emissions, io, utils
 from microhh_processing_chain.case_input import ensure_binary_precision
 from microhh_processing_chain.enums import RunMode
 
@@ -154,6 +154,16 @@ class PreProcessing:
             Path to the GPU job report executable. Only supported on GPU.
         binary_precision:
             Target precision for raw MicroHH binary files.
+        microhh_source_path:
+            Root of the MicroHH repository the executable was built from.
+            :meth:`validate` reads from it which ``.ini`` items the MicroHH
+            version of the executable supports. By default, the closest
+            parent directory of the executable that is a MicroHH source tree.
+
+    Raises:
+        ValueError: If `binary_precision` is not supported, the executable
+            cannot be found, or `microhh_source_path` is not a MicroHH source
+            tree.
     """
 
     def __init__(
@@ -163,6 +173,7 @@ class PreProcessing:
         microhh_executable_path: Union[str, Path],
         jobreport_path: Optional[Union[str, Path]] = None,
         binary_precision: Optional[type] = None,
+        microhh_source_path: Optional[Union[str, Path]] = None,
     ) -> None:
         self.case = case
         self.alps_setup = alps_setup
@@ -187,6 +198,7 @@ class PreProcessing:
             self.binary_precision = dtype
 
         self.microhh_executable_path = self._get_microhh_executable_path()
+        self.microhh_source_path = self._get_microhh_source_path(microhh_source_path)
         self._check_microhh_build_architecture()
         self._check_jobpreport_gpu()
 
@@ -209,6 +221,20 @@ class PreProcessing:
             )
 
         return mhh_files[0]
+
+    def _get_microhh_source_path(
+        self, microhh_source_path: Optional[Union[str, Path]]
+    ) -> Optional[Path]:
+        """Resolve the MicroHH source tree, by default from the executable path."""
+        if microhh_source_path is None:
+            return compatibility.find_source_directory(self.microhh_executable_path)
+
+        if not compatibility.is_source_directory(microhh_source_path):
+            raise ValueError(
+                f"'microhh_source_path' ({microhh_source_path}) is not the root of "
+                "a MicroHH source tree."
+            )
+        return Path(microhh_source_path)
 
     def _check_microhh_build_architecture(self) -> None:
         """Check if MicroHH executable matches the system architecture."""
@@ -291,6 +317,14 @@ class PreProcessing:
             restart files and stops before the job is killed. Shorter run times
             only log a warning. An existing value is kept; a warning is
             logged when the Slurm run time is shorter.
+
+            The INI file is checked against the MicroHH version of the
+            executable, read from the MicroHH source code at the commit the
+            executable was built from. Items that version does not read and
+            switch values it does not support raise a ``ValueError``. They
+            only log a warning if the source code cannot be matched exactly,
+            as for an executable built with uncommitted changes. The check is
+            skipped with a warning if no MicroHH source tree is found.
         """
         if restart_time is not None:
             self._check_restart_ini_updated(restart_time)
@@ -570,6 +604,7 @@ class PreProcessing:
         self._check_ini_content()
         self._adjust_mpi_settings()
         _ensure_wallclock_limit(self.case, self.alps_setup)
+        self._check_ini_compatibility()
         self._check_grid_match()
         self._check_nodes_match()
         self._check_grid_order()
@@ -589,6 +624,54 @@ class PreProcessing:
         """Check if the .ini file is not empty."""
         if len(self.case.config.groups) == 0:
             raise ValueError(f"{self.case.name}.ini is empty.")
+
+    def _check_ini_compatibility(self) -> None:
+        """Check the .ini file against the MicroHH version of the executable.
+
+        MicroHH ignores items it does not read and aborts on unknown switch
+        values, so both are found here, before the job is submitted.
+
+        Raises:
+            ValueError: If the .ini file has items or switch values the MicroHH
+                version does not support, and the source code read is exactly
+                the one the executable was built from.
+        """
+        if self.microhh_source_path is None:
+            logger.warning(
+                "No MicroHH source tree found for %s. Skipping the check of "
+                "%s.ini against the MicroHH version. Set 'microhh_source_path' "
+                "to enable it.",
+                self.microhh_executable_path,
+                self.case.name,
+            )
+            return
+
+        version = compatibility.read_executable_version(self.microhh_executable_path)
+        schema = compatibility.read_ini_schema(self.microhh_source_path, version)
+        problems = compatibility.find_ini_problems(self.case.config, schema)
+        version_name = "of unknown version" if version is None else version
+
+        if len(problems) == 0:
+            logger.info(
+                "%s.ini is compatible with MicroHH %s (%s).",
+                self.case.name,
+                version_name,
+                schema.source,
+            )
+            return
+
+        message = (
+            f"{self.case.name}.ini is not compatible with MicroHH {version_name} "
+            f"({self.microhh_executable_path}), checked against the "
+            f"{schema.source}:\n" + "\n".join(f"  {problem}" for problem in problems)
+        )
+        if schema.exact:
+            raise ValueError(message)
+        logger.warning(
+            "%s\nThe source code may differ from the one the executable was "
+            "built from, so this is not raised as an error.",
+            message,
+        )
 
     def _adjust_mpi_settings(self) -> None:
         """Adjust MPI settings if MPI is disabled."""

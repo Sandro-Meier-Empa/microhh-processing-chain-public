@@ -1,5 +1,28 @@
 # Changelog
 
+## 2026-12-14
+
+### Added
+
+- `PreProcessing.validate()` checks the `.ini` file against the MicroHH version
+  of the executable. The version is the `git describe` string MicroHH compiles
+  into the executable, and the supported items are read from the MicroHH
+  source code at that commit, whatever branch is checked out.
+  - Items and groups that version does not read, values other than `0`, `1`,
+    `true` or `false` for true/false switches, and unsupported values of string
+    switches such as `swsource=3d` on an older build raise a `ValueError`
+    listing all of them.
+  - They only log a warning when the source code cannot be matched exactly:
+    for an executable built with uncommitted changes (`-dirty`), or when its
+    commit is not in the repository.
+  - The source tree is found from the executable path (for example
+    `microhh/build/microhh`). Set the new `microhh_source_path` argument of
+    `PreProcessing` for an executable stored elsewhere. Without a source tree
+    the check is skipped with a warning.
+  - The new `compatibility` module holds the parts:
+    `read_executable_version()`, `find_source_directory()`,
+    `read_ini_schema()` and `find_ini_problems()`.
+
 ## 2026-12-11
 
 ### Added
