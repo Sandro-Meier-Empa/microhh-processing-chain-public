@@ -6,6 +6,7 @@ __version__ = version("microhh-processing-chain")
 
 __all__ = [
     "__version__",
+    "binary_output",
     "case_input",
     "constants",
     "enums",
@@ -14,6 +15,7 @@ __all__ = [
     "io",
     "misc",
     "monitoring",
+    "namelist",
     "plume",
     "postprocessing",
     "preprocessing",
@@ -26,6 +28,7 @@ __all__ = [
 ]
 
 from . import (
+    binary_output,
     case_input,
     constants,
     enums,
@@ -34,6 +37,7 @@ from . import (
     io,
     misc,
     monitoring,
+    namelist,
     plume,
     postprocessing,
     preprocessing,

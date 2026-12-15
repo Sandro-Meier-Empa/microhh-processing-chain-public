@@ -1,5 +1,108 @@
 # Changelog
 
+## 2026-12-11
+
+### Changed
+
+- The package no longer depends on `microhh_py` from a MicroHH checkout, so it
+  works with any MicroHH branch. The parts it used now live in two modules:
+  - `namelist.Namelist` (was `microhh_tools.Read_namelist`) reads, edits and
+    writes `.ini` files. A missing group raises `KeyError` instead of
+    `RuntimeError`.
+  - `binary_output` holds `Grid` (was `Read_grid`), `BinaryReader` (was
+    `Read_binary`) and `get_cross_indices`, plus
+    `convert_3d_fields()` and `convert_cross_sections()`, which replace the
+    `run_conversion()` functions of `3d_to_nc.py` and `cross_to_nc.py`. They
+    take `directory` and `ini_file` first, use `start_time`, `end_time` and
+    `sample_time`, accept a `Precision`, never change the working directory
+    of the Python process, and log progress instead of printing it.
+
+  `scripts/dev/setup_repos.sh` no longer clones MicroHH.
+- The licence changes from LGPLv3 to GPLv3, because the MicroHH code now
+  included in the package is GPLv3.
+
+- `PostProcessing.archive_case_on_store()` and `move_pattern_to_store()`
+  compare every copy on store byte by byte with its original on scratch, and
+  every file inside a copied folder. A copy that does not match raises
+  `OSError`. Archiving now reads each file twice, so large NetCDF outputs take
+  longer to archive.
+
+### Fixed
+
+- `PostProcessing.create_3d_output(nprocs=...)` now uses at most `nprocs`
+  worker processes. Before, it started one process per variable regardless.
+- `PostProcessing.calculate_mass_budget(read_method="binary")` reads the grid
+  file from the case directory. Before, it only worked when the working
+  directory happened to be the case directory, for example after a
+  conversion had changed it.
+- With `overwrite=False`, a file or folder already on store that differs from
+  scratch raises `FileExistsError` naming the differing paths. Before, it was
+  skipped silently, so a stale or partly copied archive was kept. A store copy
+  that matches is still skipped.
+
+## 2026-12-03
+
+### Added
+
+- `PreProcessing.stage_required_files(..., link_restart_files=True)` and
+  `PreProcessing.stage_restart_files(..., link=True)` symbolically link the
+  restart files of the parent case instead of copying them, which saves the
+  copy of the full 3D fields. The links are absolute and point at the resolved
+  files. MicroHH never saves at the first iteration and creates its output
+  files exclusively, so a run cannot write through a link into the parent.
+
+### Changed
+
+- **Breaking:** `PreProcessing.copy_required_files()` is renamed to
+  `stage_required_files()` and `copy_restart_files()` to
+  `stage_restart_files()`, because they can now link instead of copy.
+- Restart staging takes only the restart fields `<field>.<time>` and the base
+  files (`grid`, `fftwplan`, `thermo_basestate`, `rhoref`). Cross-sections at
+  the restart time (`u.xy.00010.<time>`) are no longer copied.
+
+### Fixed
+
+- Restart staging keeps a dangling symbolic link in the case directory. Before,
+  the copy followed it and wrote the file at the link's target.
+
+## 2026-12-01
+
+### Fixed
+
+- `export_plume_column()` and `sources.get_source_strength()` read
+  `[source] swvmr`, `swtimedep_strength` and `swtimedep_location` as booleans
+  when the `.ini` file spells them as text. A plume-library `.ini` with
+  `swvmr=False,False,...` stopped the export with `float('False')`, and the
+  source strengths were read as kmol s-1 because a non-empty string is truthy.
+  `PostProcessing` labels mixing ratios with the same parsing.
+- `export_plume_column()` reads the mean wind from the statistics files of
+  every leg of a restarted run. A restart rewrites `[time] starttime`, so only
+  the last leg was found and earlier snapshots had no wind.
+
+### Added
+
+- `Case.config_bool_list()` returns a boolean `.ini` value or list as a list
+  of booleans.
+- `io.statistics_file_paths()` lists the statistics files of every leg, and
+  `io.open_statistics_profiles()` opens one statistics group across them.
+
+### Changed
+
+- **Breaking:** `Case._config_bool()` is now the public `Case.config_bool()`.
+  It raises `ValueError` for a text value that is no boolean spelling instead
+  of reading it as `False`.
+
+## 2026-11-23
+
+### Added
+
+- `preprocessing.write_zero_restart_fields()` writes zero-valued restart files
+  (`<name>.<time>` and `<name>_gradbot.<time>`) for scalars that a restart lacks,
+  e.g. passive tracers left out of a spin-up. MicroHH stops with "Error loading
+  fields" when a scalar of `[fields] slist` has no restart file. The files are
+  sparse, take the precision of the restart field `u.<time>`, and existing files
+  (including symbolic links into another case) are never overwritten.
+
 ## 2026-11-17
 
 ### Changed
@@ -41,6 +144,18 @@
 - `io.open_initial_cond()` no longer fails on cases with a land-surface model.
   The `soil` group's `z` dimension clashed with the atmospheric `z` of the root
   group; it is now renamed to `z_soil`.
+
+### Fixed
+
+- `utils.to_comma_separated_list()` no longer rounds small values, such as
+  source strengths in kg s-1, to `0`: `ndecimals=1` turned 0.0278 kg s-1 into
+  `strength=0.0`. float32 input is formatted without precision artifacts
+  (`0.1` instead of `0.100000001490116`).
+
+### Changed
+
+- **Breaking:** `utils.to_comma_separated_list()` takes `nsignificant`
+  (significant digits) instead of `ndecimals` (decimal places).
 
 ### Added
 

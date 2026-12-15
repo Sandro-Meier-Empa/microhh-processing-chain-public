@@ -10,11 +10,11 @@ from pathlib import Path
 from typing import Optional, Union
 
 import cscs
-import microhh_py.microhh_tools as mht
 import pandas as pd
 
 from microhh_processing_chain import utils
 from microhh_processing_chain.enums import FileType, InitMethod
+from microhh_processing_chain.namelist import Namelist
 from microhh_processing_chain.spatial import Domain
 
 logger = logging.getLogger(__name__)
@@ -47,7 +47,7 @@ class Case:
         self._scratch_path: Optional[Path] = None
 
         # define attributes that will be set during initialisation
-        self._config: Optional[mht.Read_namelist] = None
+        self._config: Optional[Namelist] = None
         self.job_id: Optional[int] = None
 
         return None
@@ -126,14 +126,14 @@ class Case:
         return Path(self.directory, f"{self.name}.default.{start_time:07d}.nc")
 
     @property
-    def config(self) -> mht.Read_namelist:
+    def config(self) -> Namelist:
         """Get the configuration of the case from the INI file."""
         if self._config is None:
             raise RuntimeError("Config has not been loaded yet.")
         return self._config
 
     @config.setter
-    def config(self, value: mht.Read_namelist) -> None:
+    def config(self, value: Namelist) -> None:
         """Set the loaded INI configuration."""
         self._config = value
 
@@ -314,7 +314,7 @@ class Case:
                 f"{self.method} is not available. "
                 "Use 'default', 'interactive' or 'rerun'."
             )
-        self.config = mht.Read_namelist(self.ini_file_path)
+        self.config = Namelist(self.ini_file_path)
 
     def _get_job_id(self) -> Optional[int]:
         """Look for the job ID in the ``run_microhh*.out`` file.
@@ -511,7 +511,7 @@ class Case:
                     self.config.set_value(group=group, variable=variable, value=value)
 
         self.config.save(self.ini_file_path, allow_overwrite=overwrite)
-        self.config = mht.Read_namelist(self.ini_file_path)
+        self.config = Namelist(self.ini_file_path)
 
     def open_mhh_in_vscode(self, filetype: Union[FileType, str]) -> None:
         """Open the specified file in VS Code.
@@ -712,12 +712,52 @@ class Case:
         values = value if isinstance(value, list) else [value]
         return [str(item).strip() for item in values if item not in (None, "")]
 
-    def _config_bool(self, group: str, variable: str, default: bool) -> bool:
-        """Return a boolean INI value while handling string representations."""
+    def config_bool(self, group: str, variable: str, default: bool) -> bool:
+        """Return a boolean INI value while handling string representations.
+
+        The namelist reader keeps ``true``/``False`` as strings, which are all
+        truthy; read every switch through this method or
+        :meth:`config_bool_list`.
+
+        Args:
+            group: INI group, e.g. ``"source"``.
+            variable: Name of the switch.
+            default: Value used when the switch is absent.
+
+        Raises:
+            ValueError: If the value is a list or not a boolean spelling.
+        """
+        values = self.config_bool_list(group, variable, default)
+        if len(values) != 1:
+            raise ValueError(
+                f"'[{group}] {variable}' holds {len(values)} values; read it with "
+                "config_bool_list."
+            )
+        return values[0]
+
+    def config_bool_list(
+        self, group: str, variable: str, default: Optional[bool] = None
+    ) -> list[bool]:
+        """Return a boolean INI value or list as a list of booleans.
+
+        Args:
+            group: INI group, e.g. ``"source"``.
+            variable: Name of the switch.
+            default: Value used when the switch is absent; without it an
+                absent switch is an error.
+
+        Returns:
+            One boolean per listed value; a single value gives one entry.
+
+        Raises:
+            ValueError: If the switch is absent without a default or a value
+                is not a boolean spelling.
+        """
         value = self.config.get(group, variable, default)
-        if isinstance(value, str):
-            return value.lower() in {"1", "true", "yes", "on"}
-        return bool(value)
+        if value is None:
+            raise ValueError(f"The .ini file has no '[{group}] {variable}'.")
+        values = value if isinstance(value, list) else [value]
+        return [_parse_ini_bool(item, group, variable) for item in values]
 
     def _prognostic_scalar_names(self) -> set[str]:
         """Return the scalar fields saved by MicroHH for the active setup."""
@@ -769,7 +809,7 @@ class Case:
             stems.update({"dudz_mo", "dvdz_mo"})
             if swthermo != "0":
                 stems.add("dbdz_mo")
-            if not self._config_bool("boundary", "swconstantz0", True):
+            if not self.config_bool("boundary", "swconstantz0", True):
                 stems.add("obuk")
 
             default_sbcbot = self.config.get("boundary", "sbcbot", None)
@@ -796,10 +836,10 @@ class Case:
                     "qt_bot_wet",
                 }
             )
-            if not self._config_bool("boundary", "swconstantz0", True):
+            if not self.config_bool("boundary", "swconstantz0", True):
                 stems.update({"obuk_veg", "obuk_soil", "obuk_wet"})
 
-        if self._config_bool("dump", "swdump", False):
+        if self.config_bool("dump", "swdump", False):
             stems.update(self._config_list("dump", "dumplist"))
 
         return stems
@@ -819,7 +859,7 @@ class Case:
 
         cross_names = (
             self._config_list("cross", "crosslist")
-            if self._config_bool("cross", "swcross", False)
+            if self.config_bool("cross", "swcross", False)
             else []
         )
         for cross_name in cross_names:
@@ -842,7 +882,7 @@ class Case:
             if swboundary != "surface_lsm":
                 return False
             return (
-                self._config_bool("land_surface", "swhomogeneous", True)
+                self.config_bool("land_surface", "swhomogeneous", True)
                 or int(time_str) > 0
             )
 
@@ -1199,6 +1239,24 @@ def initialise_case(
     return case
 
 
+_INI_TRUE = frozenset({"1", "true", "yes", "on"})
+_INI_FALSE = frozenset({"0", "false", "no", "off"})
+
+
+def _parse_ini_bool(value: object, group: str, variable: str) -> bool:
+    """Return one INI value as a boolean; strings are matched without case."""
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in _INI_TRUE:
+            return True
+        if text in _INI_FALSE:
+            return False
+        raise ValueError(
+            f"Cannot read '[{group}] {variable}' value {value!r} as a boolean."
+        )
+    return bool(value)
+
+
 def read_case(
     case_directory: Union[str, Path], scratch_path: Optional[Union[str, Path]] = None
 ) -> Case:
@@ -1238,7 +1296,7 @@ def read_case(
             f".ini file for case '{case.name}' does not exist in {case.directory}."
         )
 
-    case.config = mht.Read_namelist(case.ini_file_path)
+    case.config = Namelist(case.ini_file_path)
 
     return case
 

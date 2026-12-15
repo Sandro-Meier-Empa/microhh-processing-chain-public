@@ -1,5 +1,6 @@
 """Post-processing utilities for MicroHH model output."""
 
+import filecmp
 import logging
 import re
 import shlex
@@ -10,9 +11,6 @@ from pathlib import Path
 from typing import Literal, Optional, TypeVar, Union, cast
 
 import cscs
-import microhh_py.convert_3d_to_nc as convert_3d_to_nc
-import microhh_py.cross_to_nc as cross_to_nc
-import microhh_py.microhh_tools as mht
 import netCDF4
 import numpy as np
 import pandas as pd
@@ -25,13 +23,48 @@ import microhh_processing_chain.initialisation as init
 import microhh_processing_chain.io as io
 import microhh_processing_chain.sources as src
 import microhh_processing_chain.thermodynamics as thermodynamics
-from microhh_processing_chain import utils
+from microhh_processing_chain import binary_output, utils
 from microhh_processing_chain.constants import GAS_MOLAR_MASS
 from microhh_processing_chain.enums import Precision
 
 logger = logging.getLogger(__name__)
 
 XarrayData = TypeVar("XarrayData", xr.Dataset, xr.DataTree)
+
+
+def _find_mismatches(source: Path, target: Path) -> list[Path]:
+    """Return the paths whose content differs between two files or directories.
+
+    Files are compared byte by byte. Directories are compared recursively: a
+    file present on only one side counts as a mismatch.
+
+    Args:
+        source: Original file or directory.
+        target: Copy of ``source`` to check.
+
+    Returns:
+        Sorted paths, relative to ``source`` for directories and the file name
+        otherwise, that differ or exist on one side only. Empty if both match.
+    """
+    if source.is_dir() and target.is_dir():
+        source_files = {p.relative_to(source) for p in source.rglob("*") if p.is_file()}
+        target_files = {p.relative_to(target) for p in target.rglob("*") if p.is_file()}
+        mismatches = source_files ^ target_files
+        mismatches.update(
+            relative
+            for relative in source_files & target_files
+            if not filecmp.cmp(source / relative, target / relative, shallow=False)
+        )
+        return sorted(mismatches)
+
+    if (
+        source.is_file()
+        and target.is_file()
+        and filecmp.cmp(source, target, shallow=False)
+    ):
+        return []
+
+    return [Path(source.name)]
 
 
 def convert_microhh_grid_to_coords(
@@ -406,16 +439,14 @@ class PostProcessing:
         variables = np.atleast_1d(variables).tolist()
 
         if variables:
-            convert_3d_to_nc.run_conversion(
-                filename=f"{self.case.name}.ini",
+            binary_output.convert_3d_fields(
                 directory=self.case.directory,
+                ini_file=f"{self.case.name}.ini",
                 variables=variables,
-                precision=(
-                    precision.value if isinstance(precision, Precision) else precision
-                ),
-                starttime=start_time,
-                endtime=end_time,
-                sampletime=sample_time,
+                precision=precision,
+                start_time=start_time,
+                end_time=end_time,
+                sample_time=sample_time,
                 nprocs=1 if nprocs is None else nprocs,
                 overwrite=overwrite,
             )
@@ -464,18 +495,16 @@ class PostProcessing:
         """
         variables_list = np.atleast_1d(variables).tolist()
         if variables_list:
-            cross_to_nc.run_conversion(
-                filename=f"{self.case.name}.ini",
+            binary_output.convert_cross_sections(
                 directory=self.case.directory,
-                modes=modes,
+                ini_file=f"{self.case.name}.ini",
                 variables=variables_list,
+                modes=modes,
                 indexes=indexes,
-                starttime=start_time,
-                endtime=end_time,
-                sampletime=sample_time,
-                precision=(
-                    precision.value if isinstance(precision, Precision) else precision
-                ),
+                precision=precision,
+                start_time=start_time,
+                end_time=end_time,
+                sample_time=sample_time,
                 nprocs=1 if nprocs is None else nprocs,
                 compression=compression,
                 order=order,
@@ -488,15 +517,23 @@ class PostProcessing:
         overwrite: bool = False,
         variables: Optional[Union[str, list]] = None,
     ) -> None:
-        """Move files used for running MicroHH to store for reproducibility.
+        """Copy files used for running MicroHH to store for reproducibility.
+
+        Every copied file is checked byte by byte against its original, and so
+        is every file that is already on store when ``overwrite`` is False.
 
         Args:
             store_path:
-                Path to the folder where the files should be moved to.
+                Path to the folder where the files should be copied to.
             overwrite:
                 Specify if existing files on 'store' should be overwritten.
             variables:
-                Names of the processed {var}.nc files to move.
+                Names of the processed {var}.nc files to copy.
+
+        Raises:
+            FileExistsError: A file already on store differs from the original
+                and ``overwrite`` is False.
+            OSError: A copy does not match its original.
         """
         store_path = Path(store_path) / self.case.full_name
 
@@ -537,15 +574,23 @@ class PostProcessing:
     def move_pattern_to_store(
         self, pattern: str, store_path: Union[str, Path], overwrite: bool = False
     ) -> None:
-        """Move files or folders with a certain pattern to store.
+        """Copy files or folders with a certain pattern to store.
+
+        Each copy is compared byte by byte with its original. A file or folder
+        that already exists on store is skipped if it matches the original.
 
         Args:
             pattern:
-                Pattern of files or folders which should be moved.
+                Pattern of files or folders which should be copied.
             store_path:
-                Path to the folder where the files or folders should be moved to.
+                Path to the folder where the files or folders should be copied to.
             overwrite:
                 Specify if existing files or folders should be overwritten.
+
+        Raises:
+            FileExistsError: A file or folder already on store differs from the
+                original and ``overwrite`` is False.
+            OSError: A copy does not match its original.
         """
         store_path = Path(store_path)
 
@@ -553,8 +598,17 @@ class PostProcessing:
             dest_item = store_path / item.name
 
             if dest_item.exists() and not overwrite:
+                mismatches = _find_mismatches(item, dest_item)
+                if mismatches:
+                    raise FileExistsError(
+                        f"'{dest_item}' already exists and differs from '{item}' "
+                        f"in: {', '.join(str(path) for path in mismatches)}. "
+                        "Pass overwrite=True to replace it."
+                    )
                 logger.info(
-                    "'%s' already exists in '%s'. Skipping.", item.name, store_path
+                    "'%s' is already archived in '%s' and matches. Skipping.",
+                    item.name,
+                    store_path,
                 )
                 continue
 
@@ -567,9 +621,18 @@ class PostProcessing:
             if item.is_dir():
                 shutil.copytree(item, dest_item)
             else:
-                shutil.copy(item, store_path)
+                shutil.copy(item, dest_item)
 
-            logger.info("Successfully copied '%s' to '%s'.", item.name, store_path)
+            mismatches = _find_mismatches(item, dest_item)
+            if mismatches:
+                raise OSError(
+                    f"Copy '{dest_item}' does not match '{item}' "
+                    f"in: {', '.join(str(path) for path in mismatches)}."
+                )
+
+            logger.info(
+                "Successfully copied and verified '%s' in '%s'.", item.name, store_path
+            )
 
     def zip_binary_files(
         self, file_pattern: str = "^.*", remove_files: bool = False
@@ -669,7 +732,7 @@ class PostProcessing:
         if self.case.config["source"]["swsource"] == "3d":
             swvmr = False
         else:
-            swvmr = np.all(self.case.config["source"]["swvmr"])
+            swvmr = all(self.case.config_bool_list("source", "swvmr"))
 
         if swvmr:
             unit = "mol mol-1"
@@ -1219,14 +1282,10 @@ class PostProcessing:
             ds.close()
             return mass_array
 
-        def get_dtype() -> Union[type[np.float64], type[np.float32]]:
+        def get_dtype() -> np.dtype:
             """Return the floating-point dtype used by MicroHH binary output."""
-            grid = mht.Read_grid(itot, jtot, ktot)
-
-            if grid.prec == "d":
-                return np.float64
-            else:
-                return np.float32
+            grid_file = self.case.directory / "grid.0000000"
+            return binary_output.Grid(itot, jtot, ktot, filename=grid_file).dtype
 
         mass_dict: dict[str, object] = {"time": time_range}
         for i, scalar in enumerate(scalars):

@@ -16,8 +16,9 @@ This repository also relies on several local companion packages such as
 - [`ddeq`](https://gitlab.com/empa503/remote-sensing/ddeq)
 - [`LS2D`](https://github.com/LS2D/LS2D)
 - [`u-cat`](https://gitlab.com/empa503/general-tools/u-cat)
-- [`microhh_py`](https://github.com/Sandro-Meier-Empa/microhh) (fork to make python scripts available as a package)
 - [`microhhpy`](https://github.com/microhh/microhhpy)
+
+MicroHH itself is not installed by this package. Use any MicroHH branch to run the model. The tools for reading namelists and converting binary output to NetCDF are included in `microhh_processing_chain` (adapted from MicroHH's `python/` folder).
 
 The repositories can be cloned with the `setup_repos.sh` script in `scripts/dev/`. This script will clone the repositories into the same parent directory as `microhh-processing-chain` and update them if they already exist. Then it installs the packages from the correct branch in editable mode. You can run the script with:
 ```bash
