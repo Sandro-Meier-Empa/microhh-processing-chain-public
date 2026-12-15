@@ -135,15 +135,18 @@ def test_non_numeric_wallclock_limit_raises(tmp_path: Path) -> None:
         pre._ensure_wallclock_limit(case, _make_setup("06:00:00"))
 
 
-def _make_gpu_setup() -> cscs.AlpsSetup:
-    """Create a single-GPU Alps setup."""
+def _make_gpu_setup(
+    gpus_per_node: int = 1, cpus_per_task: Optional[int] = None
+) -> cscs.AlpsSetup:
+    """Create an Alps setup with GPUs, by default a single one."""
     return cscs.AlpsSetup(
         cluster="santis",
         processor="gpu",
         account="test",
         run_time="10:00:00",
         partition="normal",
-        gpus_per_node=1,
+        gpus_per_node=gpus_per_node,
+        cpus_per_task=cpus_per_task,
     )
 
 
@@ -170,22 +173,77 @@ def test_single_run_command_changes_into_case_directory(
         )
 
 
+def test_single_run_command_requests_cpus(tmp_path: Path) -> None:
+    case = _make_case(tmp_path)
+    case.scratch_path = tmp_path / "case_dir"
+
+    commands = pre._get_single_run_command(["run"], case=case, cpus_per_task=72)
+
+    assert commands == [
+        f"srun --cpus-per-task=72 --chdir={case.scratch_path} "
+        f"{case.scratch_path}/microhh run test"
+    ]
+
+
+def test_cpus_per_case_of_gpu_setup_are_the_cores_of_one_gpu() -> None:
+    setup = _make_gpu_setup()
+
+    assert pre._cpus_per_case(setup) == setup.cpus_per_gpu
+    assert pre._cpus_per_case(setup) is not None
+
+
+def test_cpus_per_case_prefers_cpus_per_task_of_setup() -> None:
+    assert pre._cpus_per_case(_make_gpu_setup(cpus_per_task=32)) == 32
+
+
+def test_cpus_per_case_of_cpu_setup_is_none() -> None:
+    assert pre._cpus_per_case(_make_setup("01:00:00")) is None
+
+
+def test_multiple_cases_require_cpus_per_case(tmp_path: Path) -> None:
+    case = _make_case(tmp_path)
+
+    with pytest.raises(ValueError, match="cpus_per_task_per_case is required"):
+        pre._get_microhh_run_commands([case, case], mode="restart")
+
+
+def test_run_4x_script_with_two_cases_takes_cpus_from_setup(tmp_path: Path) -> None:
+    case = _make_case(tmp_path)
+    case.scratch_path = tmp_path / "case_dir"
+    case.scratch_path.mkdir()
+    setup = _make_gpu_setup(gpus_per_node=2)
+
+    slurm_job = pre.create_run_4x_script(
+        [case, case], setup, scratch_path=tmp_path, mode="restart"
+    )
+
+    srun_lines = [
+        line for line in Path(slurm_job.path).read_text().splitlines() if "srun" in line
+    ]
+    assert len(srun_lines) == 1
+    assert f" --cpus-per-task={setup.cpus_per_gpu} " in srun_lines[0]
+
+
 def test_run_4x_script_with_one_case_runs_in_case_directory(tmp_path: Path) -> None:
     # Regression: with a single case, the sbatch script runs from the shared
-    # scratch directory, so MicroHH could not find the case INI file.
+    # scratch directory, so MicroHH could not find the case INI file. Without
+    # --cpus-per-task, Slurm bound MicroHH to one of the cores of the GPU.
     case = _make_case(tmp_path)
     case.scratch_path = tmp_path / "case_dir"
     case.scratch_path.mkdir()
 
+    setup = _make_gpu_setup()
+
     slurm_job = pre.create_run_4x_script(
-        [case], _make_gpu_setup(), scratch_path=tmp_path, mode="restart"
+        [case], setup, scratch_path=tmp_path, mode="restart"
     )
 
     script = Path(slurm_job.path).read_text().splitlines()
     assert f"#SBATCH --chdir={tmp_path}" in script
     srun_lines = [line for line in script if line.startswith("srun")]
     assert srun_lines == [
-        f"srun --chdir={case.scratch_path} {case.scratch_path}/microhh run test"
+        f"srun --cpus-per-task={setup.cpus_per_gpu} --chdir={case.scratch_path} "
+        f"{case.scratch_path}/microhh run test"
     ]
 
 

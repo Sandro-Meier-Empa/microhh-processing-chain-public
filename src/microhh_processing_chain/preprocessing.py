@@ -563,6 +563,7 @@ class PreProcessing:
         commands = _get_microhh_run_commands(
             case_list=[self.case],
             mode=mode,
+            cpus_per_task_per_case=_cpus_per_case(self.alps_setup),
             jobreport_path=(
                 str(self.jobreport_path) if self.jobreport_path is not None else None
             ),
@@ -1503,10 +1504,30 @@ def write_zero_restart_fields(
     return written
 
 
+def _cpus_per_case(alps_setup: cscs.AlpsSetup) -> Optional[int]:
+    """Return the number of CPU cores each case runs on.
+
+    MicroHH computes the statistics, and part of a time step of a GPU run, on
+    the CPU with OpenMP threads. Slurm binds a job step to one core unless
+    ``srun`` is given ``--cpus-per-task``.
+
+    Args:
+        alps_setup: Slurm setup of the job.
+
+    Returns:
+        ``cpus_per_task`` of the setup if it is set, otherwise the cores Slurm
+        allocates with each GPU. ``None`` for a setup that defines neither, for
+        which ``srun`` gets no ``--cpus-per-task``.
+    """
+    if alps_setup.cpus_per_task is not None:
+        return alps_setup.cpus_per_task
+    return alps_setup.cpus_per_gpu
+
+
 def _get_microhh_run_commands(
     case_list: list[init.Case],
     mode: Union[RunMode, str] = RunMode.RUN,
-    cpus_per_task_per_case: int = 72,
+    cpus_per_task_per_case: Optional[int] = None,
     gpus_per_task_per_case: int = 1,
     jobreport_path: Optional[str] = None,
 ) -> list[str]:
@@ -1517,13 +1538,19 @@ def _get_microhh_run_commands(
         mode: Run mode, determines which phases of MicroHH to execute.
             "run" (default) executes both "init" and "run" phases, while
             "rerun" and "restart" execute only the "run" phase.
-        cpus_per_task_per_case: CPUs per srun step (multi-GPU only).
+        cpus_per_task_per_case: CPUs per srun step, see :func:`_cpus_per_case`.
+            Required for more than one case. For one case, ``None`` leaves
+            out ``--cpus-per-task``.
         gpus_per_task_per_case: GPUs per srun step (multi-GPU only).
-        jobreport_path: Optional wrapper prefix for the final phase
-            (multi-GPU only).
+        jobreport_path: Optional wrapper prefix for the final phase.
 
     Returns:
         list of shell command strings.
+
+    Raises:
+        ValueError: If `mode` is unknown, if the number of cases is not between
+            1 and 4, or if `cpus_per_task_per_case` is missing for more than
+            one case.
     """
     case_list = list(case_list)
     mode_val = mode.value if isinstance(mode, RunMode) else str(mode).lower()
@@ -1537,10 +1564,17 @@ def _get_microhh_run_commands(
 
     if len(case_list) == 1:
         return _get_single_run_command(
-            phases, case=case_list[0], jobreport_path=jobreport_path
+            phases,
+            case=case_list[0],
+            jobreport_path=jobreport_path,
+            cpus_per_task=cpus_per_task_per_case,
         )
 
     elif len(case_list) > 1 and len(case_list) <= 4:
+        if cpus_per_task_per_case is None:
+            raise ValueError(
+                "cpus_per_task_per_case is required to run more than one case."
+            )
         return _get_multi_run_commands(
             phases,
             case_list=case_list,
@@ -1557,9 +1591,12 @@ def _get_microhh_run_commands(
 
 
 def _get_single_run_command(
-    phases: list[str], case: init.Case, jobreport_path: Optional[str] = None
+    phases: list[str],
+    case: init.Case,
+    jobreport_path: Optional[str] = None,
+    cpus_per_task: Optional[int] = None,
 ) -> list[str]:
-    """Generate srun commands for a single-case run, e.g. on a CPU node.
+    """Generate srun commands for a single-case run.
 
     Each srun step runs inside the case directory, because MicroHH opens
     ``{case.name}.ini`` and its input files relative to the working directory,
@@ -1569,12 +1606,18 @@ def _get_single_run_command(
         phases: list of MicroHH phases to execute (e.g. ["init", "run"]).
         case: The case to run.
         jobreport_path: Optional jobreport wrapper for the run phase.
+        cpus_per_task: CPU cores of the srun step. ``None`` leaves out
+            ``--cpus-per-task``; Slurm then binds a step with one task to one
+            core.
 
     Returns:
         list of shell command strings.
     """
     commands = []
-    srun_prefix = f"srun --chdir={case.scratch_path}"
+    srun_prefix = "srun"
+    if cpus_per_task is not None:
+        srun_prefix += f" --cpus-per-task={cpus_per_task}"
+    srun_prefix += f" --chdir={case.scratch_path}"
     executable = f"{case.scratch_path}/microhh"
     last_phase_idx = len(phases) - 1
     for phase_idx, phase in enumerate(phases):
@@ -1589,7 +1632,7 @@ def _get_single_run_command(
 def _get_multi_run_commands(
     phases: list[str],
     case_list: list[init.Case],
-    cpus_per_task_per_case: int = 72,
+    cpus_per_task_per_case: int,
     gpus_per_task_per_case: int = 1,
     jobreport_path: Optional[str] = None,
 ) -> list[str]:
@@ -1703,6 +1746,7 @@ def create_run_4x_script(
     commands = _get_microhh_run_commands(
         case_list=cases,
         mode=mode,
+        cpus_per_task_per_case=_cpus_per_case(alps_setup),
         jobreport_path=jobreport_path,
     )
 

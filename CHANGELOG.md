@@ -4,6 +4,18 @@
 
 ### Fixed
 
+- A job script for a single case on a GPU node gives MicroHH the CPU cores of
+  its GPU: `srun` is called with `--cpus-per-task`. Before, Slurm bound the
+  model to one core, on which the statistics took 10 to 28 s per sample instead
+  of about 1 s and a time step up to 1.8 times as long (600 x 600 x 256 points).
+  This affects `PreProcessing.create_run_script()` and `create_run_4x_script()`
+  with one case.
+  - The number of cores is `cpus_per_task` of the Slurm setup if it is set,
+    otherwise `AlpsSetup.cpus_per_gpu`. The scripts for two to four cases take
+    it from there as well, instead of a fixed 72. This needs the `cscs` package
+    of 2026-12-15 or later.
+  - A setup without GPUs and without `cpus_per_task` gets the same script as
+    before.
 - `PostProcessing.calculate_mass_budget()` works for restarted runs: the budget
   runs from `[time] starttime` and the prescribed mass is the mass emitted since
   then. Before, it read tracer files from time 0 and counted emissions from
