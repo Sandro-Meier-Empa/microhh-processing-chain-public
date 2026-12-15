@@ -381,3 +381,54 @@ def test_preprocessing_writes_single_precision_and_updates_ini(tmp_path: Path) -
     pre_processing._check_3d_source_files()
     pre_processing._ensure_input_file_precision()
     assert [path.stat().st_ino for path in paths] == inodes
+
+
+def test_mass_budget_of_a_restarted_run(tmp_path: Path) -> None:
+    """A release leg from t0 > 0 is compared with the mass emitted since t0."""
+    case = _make_case(tmp_path)
+    t0, t_end, savetime = 3600, 4200, 300
+    case.modify_ini({"time": {"starttime": t0, "endtime": t_end, "savetime": savetime}})
+    case.modify_ini(
+        emissions.create_3d_emission(
+            case, ["ch4"], [45.0], [35.0], [25.0], [2.0], dtype=np.float32
+        )
+    )
+    directory = Path(case.directory)
+
+    # grid.0000000 in single precision, statistics with rhoref and zh
+    z = (np.arange(KTOT) + 0.5) * ZSIZE / KTOT
+    zh = np.arange(KTOT + 1) * ZSIZE / KTOT
+    x = (np.arange(ITOT) + 0.5) * DX
+    y = (np.arange(JTOT) + 0.5) * DY
+    grid = [x, x - DX / 2, y, y - DY / 2, z, zh[:-1]]
+    np.concatenate(grid).astype(np.float32).tofile(directory / "grid.0000000")
+    rho = emissions.reference_density(case)
+    xr.DataTree.from_dict(
+        {
+            "/": xr.Dataset(coords={"z": z, "zh": zh}),
+            "/default": xr.Dataset({"rhoref": ("z", rho)}),
+        }
+    ).to_netcdf(case.statistics_file_path)
+
+    # tracer fields that hold exactly the mass emitted since t0, spread over a column
+    times = np.arange(t0, t_end + 1, savetime)
+    layer_mass = rho * np.diff(zh) * DX * DY
+    fields = []
+    for t in times:
+        field = np.zeros((KTOT, JTOT, ITOT), dtype=np.float32)
+        field[:5, 3, 4] = 2.0 * (t - t0) / 5 / layer_mass[:5]
+        field.tofile(directory / f"ch4.{t:07d}")
+        fields.append(field)
+    xr.Dataset(
+        {"ch4": (("time", "z", "y", "x"), np.array(fields))},
+        coords={"time": times, "z": z, "y": y, "x": x},
+    ).to_netcdf(directory / "ch4.nc")
+
+    processing = post.PostProcessing(case)
+    for method in ("binary", "netcdf"):
+        budget = processing.calculate_mass_budget(read_method=method)
+        np.testing.assert_array_equal(budget["time"], times)
+        np.testing.assert_allclose(budget["prescribed_ch4_mass"], 2.0 * (times - t0))
+        np.testing.assert_allclose(
+            budget["simulated_ch4_mass"], 2.0 * (times - t0), rtol=1e-6
+        )

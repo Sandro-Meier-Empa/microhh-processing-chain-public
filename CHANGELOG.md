@@ -1,5 +1,14 @@
 # Changelog
 
+## 2026-12-15
+
+### Fixed
+
+- `PostProcessing.calculate_mass_budget()` works for restarted runs: the budget
+  runs from `[time] starttime` and the prescribed mass is the mass emitted since
+  then. Before, it read tracer files from time 0 and counted emissions from
+  time 0, so a release leg failed. The netCDF reader selects times by value.
+
 ## 2026-12-14
 
 ### Added
