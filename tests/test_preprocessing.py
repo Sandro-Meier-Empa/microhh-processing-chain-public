@@ -132,3 +132,20 @@ def test_non_numeric_wallclock_limit_raises(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="wallclocklimit"):
         pre._ensure_wallclock_limit(case, _make_setup("06:00:00"))
+
+
+def test_3d_source_check_keeps_sourcelist_with_heat(tmp_path: Path) -> None:
+    case = _make_case(tmp_path)
+    case.modify_ini(
+        {"source": {"swsource": "3d", "sourcelist": ["co2", "co"], "swheat": True}}
+    )
+    for name in ("co2", "co", "te", "qe"):
+        (case.directory / f"{name}_emission.0000000").touch()
+    # Without __init__, which checks the executable and may connect over SSH.
+    pre_processing = pre.PreProcessing.__new__(pre.PreProcessing)
+    pre_processing.case = case
+
+    pre_processing._check_3d_source_files()
+
+    # 'te' and 'qe' must not be added to the sourcelist of the case.
+    assert case.config["source"]["sourcelist"] == ["co2", "co"]

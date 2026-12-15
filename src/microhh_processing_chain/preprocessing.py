@@ -986,8 +986,8 @@ class PreProcessing:
 
     def _check_3d_source_files(self) -> None:
         """Check that all required 3D emission files are present."""
-        source_names = utils.object_to_list(
-            self.case.config.get("source", "sourcelist", [])
+        source_names = list(
+            utils.object_to_list(self.case.config.get("source", "sourcelist", []))
         )
         if _is_switch_active(self.case.config.get("source", "swheat", False)):
             source_names.extend(("te", "qe"))
