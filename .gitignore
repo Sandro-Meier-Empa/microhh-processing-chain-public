@@ -4,6 +4,8 @@ data/
 *.egg-info
 
 *.pyc
+
+*.pickle
 __pycache__
 
 pyrightconfig.json
