@@ -1,5 +1,22 @@
 # Changelog
 
+## 2026-12-17
+
+### Added
+
+- `binary_output.convert_3d_fields()` takes `least_significant_digit`. The
+  values are rounded to this number of decimals before they are compressed,
+  which makes the NetCDF files of turbulent fields about 2 to 3 times smaller.
+  With 3 the largest error is 4.9e-4. The default `None` keeps all digits.
+
+### Changed
+
+- `WindProcessing.create_2d_wind()` saves only `u` and `v` in `wind_2D.nc`, as
+  compressed float32, which makes the file about 5 times smaller. `speed` and
+  `direction` are derived from `u` and `v` when an existing file is loaded, so
+  the returned dataset is the same as before. Files that still contain `speed`
+  and `direction` are read unchanged.
+
 ## 2026-12-16
 
 ### Changed

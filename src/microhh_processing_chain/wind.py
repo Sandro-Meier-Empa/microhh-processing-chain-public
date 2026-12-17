@@ -186,7 +186,10 @@ class WindProcessing:
                 wind_nc_path.unlink()
                 logger.info("Overwriting %s", wind_nc_path)
             else:
-                return io.open_microhh_nc(self.case, variable="wind_2D", chunks=chunks)
+                wind_data = io.open_microhh_nc(
+                    self.case, variable="wind_2D", chunks=chunks
+                )
+                return self._add_speed_and_direction(wind_data)
 
         self._check_wind_integration(method, gas, height)
 
@@ -196,16 +199,9 @@ class WindProcessing:
 
         wind_data = self.vertically_integrate_wind(wind_data, method, gas, height)
 
-        # compute wind speed and direction
-        wind_data["speed"] = np.sqrt(wind_data.u**2 + wind_data.v**2)
-        wind_data["direction"] = ddeq.wind.calculate_wind_direction(
-            wind_data.u, wind_data.v
-        )
-        # add units
+        wind_data = self._add_speed_and_direction(wind_data)
         for wind_var in wind_vars:
             wind_data[wind_var].attrs["units"] = "m s-1"
-        wind_data["speed"].attrs["units"] = "m s-1"
-        wind_data["direction"].attrs["units"] = "°"
 
         method_description = {
             "mean": "vertical mean of wind",
@@ -221,8 +217,40 @@ class WindProcessing:
         wind_data.attrs.update(attributes)
 
         if save:
-            wind_data.to_netcdf(wind_nc_path)
+            # speed and direction are derived on load, so only u and v are stored
+            stored = wind_data.drop_vars(["speed", "direction"])
+            encoding = {
+                name: {
+                    "dtype": "float32",
+                    "zlib": True,
+                    "complevel": 4,
+                    "shuffle": True,
+                }
+                for name in stored.data_vars
+            }
+            stored.to_netcdf(wind_nc_path, encoding=encoding)
 
+        return wind_data
+
+    @staticmethod
+    def _add_speed_and_direction(wind_data: xr.Dataset) -> xr.Dataset:
+        """Add wind speed and direction derived from u and v when missing.
+
+        Args:
+            wind_data:
+                Dataset with the wind components ``u`` and ``v``.
+
+        Returns:
+            The dataset with ``speed`` and ``direction``.
+        """
+        if "speed" not in wind_data:
+            wind_data["speed"] = np.sqrt(wind_data.u**2 + wind_data.v**2)
+            wind_data["speed"].attrs["units"] = "m s-1"
+        if "direction" not in wind_data:
+            wind_data["direction"] = ddeq.wind.calculate_wind_direction(
+                wind_data.u, wind_data.v
+            )
+            wind_data["direction"].attrs["units"] = "°"
         return wind_data
 
     def _get_wind_vars(self, method: Union[WindIntegrationMethod, str]) -> list:
