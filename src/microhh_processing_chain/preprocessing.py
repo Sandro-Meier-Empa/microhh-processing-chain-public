@@ -1499,7 +1499,7 @@ def _get_microhh_run_commands(
     case_list: list[init.Case],
     mode: Union[RunMode, str] = RunMode.RUN,
     cpus_per_task_per_case: Optional[int] = None,
-    gpus_per_task_per_case: int = 1,
+    gpus_per_node: Optional[int] = None,
     jobreport_path: Optional[str] = None,
 ) -> list[str]:
     """Generate the shell commands to run MicroHH.
@@ -1512,16 +1512,17 @@ def _get_microhh_run_commands(
         cpus_per_task_per_case: CPUs per srun step, see :func:`_cpus_per_case`.
             Required for more than one case. For one case, ``None`` leaves
             out ``--cpus-per-task``.
-        gpus_per_task_per_case: GPUs per srun step (multi-GPU only).
+        gpus_per_node: GPUs of each node of the job, one case per GPU.
+            Required for more than one case.
         jobreport_path: Optional wrapper prefix for the final phase.
 
     Returns:
         list of shell command strings.
 
     Raises:
-        ValueError: If `mode` is unknown, if the number of cases is not between
-            1 and 4, or if `cpus_per_task_per_case` is missing for more than
-            one case.
+        ValueError: If `mode` is unknown, if `case_list` is empty, or if
+            `cpus_per_task_per_case` or `gpus_per_node` is missing for more
+            than one case.
     """
     case_list = list(case_list)
     mode_val = mode.value if isinstance(mode, RunMode) else str(mode).lower()
@@ -1533,6 +1534,9 @@ def _get_microhh_run_commands(
     else:
         raise ValueError("mode must be either 'run', 'rerun', or 'restart'")
 
+    if not case_list:
+        raise ValueError("Expected at least one case, but got none.")
+
     if len(case_list) == 1:
         return _get_single_run_command(
             phases,
@@ -1541,24 +1545,19 @@ def _get_microhh_run_commands(
             cpus_per_task=cpus_per_task_per_case,
         )
 
-    elif len(case_list) > 1 and len(case_list) <= 4:
-        if cpus_per_task_per_case is None:
-            raise ValueError(
-                "cpus_per_task_per_case is required to run more than one case."
-            )
-        return _get_multi_run_commands(
-            phases,
-            case_list=case_list,
-            cpus_per_task_per_case=cpus_per_task_per_case,
-            gpus_per_task_per_case=gpus_per_task_per_case,
-            jobreport_path=jobreport_path,
-        )
-    else:
+    if cpus_per_task_per_case is None:
         raise ValueError(
-            f"Expected between 1 and 4 cases, but got {len(case_list)}. For a "
-            "multi-GPU run, please provide 4 cases to use compute resources "
-            "efficiently."
+            "cpus_per_task_per_case is required to run more than one case."
         )
+    if gpus_per_node is None:
+        raise ValueError("gpus_per_node is required to run more than one case.")
+    return _get_multi_run_commands(
+        phases,
+        case_list=case_list,
+        cpus_per_task_per_case=cpus_per_task_per_case,
+        gpus_per_node=gpus_per_node,
+        jobreport_path=jobreport_path,
+    )
 
 
 def _get_single_run_command(
@@ -1604,72 +1603,97 @@ def _get_multi_run_commands(
     phases: list[str],
     case_list: list[init.Case],
     cpus_per_task_per_case: int,
-    gpus_per_task_per_case: int = 1,
+    gpus_per_node: int,
     jobreport_path: Optional[str] = None,
 ) -> list[str]:
-    """Generate srun commands that launch up to 4 cases in parallel on a GPU node.
+    """Generate commands that run several cases in parallel, one per GPU.
+
+    Case ``i`` runs on GPU ``i % gpus_per_node`` of node ``i // gpus_per_node``
+    of the job. Each srun step is pinned to its node with ``--nodelist``,
+    because Slurm could otherwise place several steps on the same node and
+    leave other nodes idle. The phases of each case run one after another in a
+    background shell function, so a case does not wait for the other cases,
+    and a failed phase skips the remaining phases of that case only. The script
+    exits with a non-zero status if any case failed.
 
     Args:
         phases: list of MicroHH phases to execute (e.g. ["init", "run"]).
         case_list: Cases to run in parallel, one per GPU.
         cpus_per_task_per_case: CPUs per srun step.
-        gpus_per_task_per_case: GPUs per srun step.
+        gpus_per_node: GPUs of each node of the job.
         jobreport_path: Optional wrapper prefix for the final phase.
 
     Returns:
         list of shell command strings.
     """
-    if len(case_list) > 4:
-        raise ValueError(
-            f"Expected at most 4 cases for multi-GPU run, but got {len(case_list)}."
-        )
     case_name = _get_common_case_name(case_list)
     n_cases = len(case_list)
     executable = "./microhh"
 
-    commands = []
-
-    # Bash array with case directories
-    commands.append("# Define the cases to run")
-    commands.append("DIRS=(")
-    for case in case_list:
-        commands.append(f'    "{case.scratch_path}"')
-    commands.append(")")
-    commands.append("")
+    commands = [
+        "# Nodes of the job; case i runs on node i / GPUS_PER_NODE",
+        'NODES=($(scontrol show hostnames "$SLURM_JOB_NODELIST"))',
+        f"GPUS_PER_NODE={gpus_per_node}",
+        "",
+        "# Define the cases to run",
+        "DIRS=(",
+    ]
+    commands.extend(f'    "{case.scratch_path}"' for case in case_list)
+    commands.extend(
+        [
+            ")",
+            "",
+            "# Run all phases of one case on one GPU",
+            "run_case() {",
+            "    local i=$1",
+            '    local dir="${DIRS[$i]}"',
+            '    local node="${NODES[$((i / GPUS_PER_NODE))]}"',
+            "    local step_args=(--exclusive --nodes=1 --ntasks=1"
+            ' --nodelist="$node"'
+            f" --cpus-per-task={cpus_per_task_per_case}"
+            ' --gres=gpu:1 --chdir="$dir")',
+        ]
+    )
 
     last_phase_idx = len(phases) - 1
     for phase_idx, phase in enumerate(phases):
-        commands.append(f"# Launch '{phase}' phase")
-        commands.append(f"for i in {{0..{n_cases - 1}}}; do")
-
-        srun_prefix = (
-            f"    srun --exclusive"
-            f" --ntasks=1"
-            f" --cpus-per-task={cpus_per_task_per_case}"
-            f" --gres=gpu:{gpus_per_task_per_case}"
-            f" --chdir=${{DIRS[$i]}}"
-            f" --output=${{DIRS[$i]}}/{phase}_microhh_%j.out"
+        wrapper = (
+            f"{jobreport_path} -- "
+            if jobreport_path and phase_idx == last_phase_idx
+            else ""
         )
+        cmd = (
+            f'    srun "${{step_args[@]}}" --output="$dir/{phase}_microhh_%j.out"'
+            f" {wrapper}{executable} {phase} {case_name}"
+        )
+        if phase_idx != last_phase_idx:
+            cmd += " || return 1"
+        commands.append(cmd)
 
-        if jobreport_path and phase_idx == last_phase_idx:
-            srun_cmd = (
-                f"{srun_prefix} \\\n         {jobreport_path} -- "
-                f"{executable} {phase} {case_name} &"
-            )
-        else:
-            srun_cmd = f"{srun_prefix} \\\n         {executable} {phase} {case_name} &"
-
-        commands.append(srun_cmd)
-        commands.append("done")
-        commands.append("")
-        commands.append(f"# Wait for all '{phase}' phases to complete")
-        commands.append("wait || exit 1")
-        commands.append("")
+    commands.extend(
+        [
+            "}",
+            "",
+            "# Launch all cases in parallel",
+            "PIDS=()",
+            f"for i in {{0..{n_cases - 1}}}; do",
+            '    run_case "$i" &',
+            "    PIDS+=($!)",
+            "done",
+            "",
+            "# Wait for all cases and fail if any of them failed",
+            "status=0",
+            'for pid in "${PIDS[@]}"; do',
+            '    wait "$pid" || status=1',
+            "done",
+            "exit $status",
+        ]
+    )
 
     return commands
 
 
-def create_run_4x_script(
+def create_multi_run_script(
     cases: list[init.Case],
     alps_setup: cscs.AlpsSetup,
     scratch_path: Union[str, Path],
@@ -1677,15 +1701,32 @@ def create_run_4x_script(
     overwrite: bool = False,
     jobreport_path: Optional[str] = None,
 ) -> cscs.SlurmJob:
-    """Create a SLURM script that runs prepared simulations on a GPU node.
+    """Create a SLURM script that runs prepared simulations on GPU nodes.
+
+    The job runs one case per GPU on ``alps_setup.nodes`` nodes with
+    ``alps_setup.gpus_per_node`` GPUs each, e.g. 20 cases on 5 nodes with 4
+    GPUs. The whole job counts as a single job towards the Slurm job limit.
+    All cases must share the same case name.
 
     ``[master] wallclocklimit`` in the INI file of each case is set to the Slurm
     run time of `alps_setup` if it is at least 2 h. For shorter run times it is
     removed and a warning is logged. An existing value is overwritten.
 
+    Args:
+        cases: Prepared cases to run.
+        alps_setup: Slurm setup of the job.
+        scratch_path: Working directory of the job, where the sbatch script is
+            written.
+        mode: Run mode passed to MicroHH, see :class:`RunMode`.
+        overwrite: Whether to overwrite an existing sbatch script.
+        jobreport_path: Optional jobreport wrapper for the last phase.
+
+    Returns:
+        Job handle of the sbatch script.
+
     Raises:
-        ValueError: If `alps_setup` allocates no GPUs, or if the number of
-            allocated GPUs does not match the number of cases.
+        ValueError: If `alps_setup` allocates no GPUs, or if there are more
+            cases than allocated GPUs.
     """
     ncases = len(cases)
     run_mode = mode.value if isinstance(mode, RunMode) else str(mode).lower()
@@ -1694,18 +1735,20 @@ def create_run_4x_script(
     if alps_setup.gpus_per_node is None:
         raise ValueError(
             "alps_setup allocates no GPUs ('gpus_per_node' is not set), but "
-            f"create_run_4x_script runs {ncases} cases on a GPU node. Use a GPU "
-            "setup with 'gpus_per_node' set to the number of cases."
+            f"create_multi_run_script runs {ncases} cases on GPU nodes. Use a GPU "
+            "setup with 'gpus_per_node' set."
         )
 
-    if alps_setup.gpus_per_node != ncases:
+    ngpus = alps_setup.nodes * alps_setup.gpus_per_node
+    if ncases > ngpus:
         raise ValueError(
-            "The number of GPUs allocated in alps_setup "
-            f"({alps_setup.gpus_per_node}) must match the number of cases ({ncases})."
+            f"{ncases} cases exceed the {ngpus} GPUs allocated in alps_setup "
+            f"({alps_setup.nodes} nodes with {alps_setup.gpus_per_node} GPUs each)."
         )
-
-    if ncases != 4:
-        logger.warning("Expected 4 cases, but got %d.", len(cases))
+    if ncases < ngpus:
+        logger.warning(
+            "%d cases use only %d of the %d allocated GPUs.", ncases, ncases, ngpus
+        )
 
     # The shared setup can differ from the one each case was validated with.
     for case in cases:
@@ -1717,6 +1760,7 @@ def create_run_4x_script(
         case_list=cases,
         mode=mode,
         cpus_per_task_per_case=_cpus_per_case(alps_setup),
+        gpus_per_node=alps_setup.gpus_per_node,
         jobreport_path=jobreport_path,
     )
 
@@ -1824,6 +1868,6 @@ def interpolate_to_model_profile(
 
 __all__ = [
     "PreProcessing",
-    "create_run_4x_script",
+    "create_multi_run_script",
     "interpolate_to_model_profile",
 ]

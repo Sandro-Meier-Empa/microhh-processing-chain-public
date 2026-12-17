@@ -20,7 +20,7 @@ def add_progress_to_df(df: pd.DataFrame) -> pd.DataFrame:
 
     A job's ``WORK_DIR`` is either a case directory (single-case job) or the
     folder holding the cases of a multi-GPU job (see
-    :func:`~microhh_processing_chain.preprocessing.create_run_4x_script`). The
+    :func:`~microhh_processing_chain.preprocessing.create_multi_run_script`). The
     cases of a multi-GPU job are the subdirectories that contain the job's run
     log ``run_microhh_<JOBID>.out``.
 

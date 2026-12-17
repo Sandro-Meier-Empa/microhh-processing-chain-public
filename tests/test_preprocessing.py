@@ -226,24 +226,128 @@ def test_multiple_cases_require_cpus_per_case(tmp_path: Path) -> None:
         pre._get_microhh_run_commands([case, case], mode="restart")
 
 
-def test_run_4x_script_with_two_cases_takes_cpus_from_setup(tmp_path: Path) -> None:
+def test_multi_run_script_with_two_cases_takes_cpus_from_setup(tmp_path: Path) -> None:
     case = _make_case(tmp_path)
     case.scratch_path = tmp_path / "case_dir"
     case.scratch_path.mkdir()
     setup = _make_gpu_setup(gpus_per_node=2)
 
-    slurm_job = pre.create_run_4x_script(
+    slurm_job = pre.create_multi_run_script(
         [case, case], setup, scratch_path=tmp_path, mode="restart"
     )
 
-    srun_lines = [
-        line for line in Path(slurm_job.path).read_text().splitlines() if "srun" in line
-    ]
+    script = Path(slurm_job.path).read_text().splitlines()
+    step_args = [line for line in script if "local step_args=" in line]
+    assert len(step_args) == 1
+    assert f" --cpus-per-task={setup.cpus_per_gpu} " in step_args[0]
+    srun_lines = [line for line in script if line.lstrip().startswith("srun ")]
     assert len(srun_lines) == 1
-    assert f" --cpus-per-task={setup.cpus_per_gpu} " in srun_lines[0]
 
 
-def test_run_4x_script_with_one_case_runs_in_case_directory(tmp_path: Path) -> None:
+def _make_multi_node_cases(tmp_path: Path, ncases: int) -> list[init.Case]:
+    """Create cases that share one INI file but run in separate directories."""
+    base = _make_case(tmp_path)
+    cases = []
+    for i in range(ncases):
+        case = init.read_case(base.directory)
+        case.scratch_path = tmp_path / f"case_{i:02d}"
+        case.scratch_path.mkdir()
+        cases.append(case)
+    return cases
+
+
+def _make_multi_node_setup(nodes: int, gpus_per_node: int = 4) -> cscs.AlpsSetup:
+    """Create a Säntis GPU setup spanning several nodes."""
+    return cscs.AlpsSetup(
+        cluster="santis",
+        processor="gpu",
+        account="test",
+        run_time="10:00:00",
+        partition="normal",
+        nodes=nodes,
+        gpus_per_node=gpus_per_node,
+        cpus_per_task=72,
+    )
+
+
+@pytest.mark.parametrize(
+    ("mode", "phases"), [("run", ["init", "run"]), ("restart", ["run"])]
+)
+def test_multi_run_script_spreads_cases_over_nodes(
+    tmp_path: Path, mode: str, phases: list[str]
+) -> None:
+    cases = _make_multi_node_cases(tmp_path, 20)
+    setup = _make_multi_node_setup(nodes=5)
+
+    slurm_job = pre.create_multi_run_script(
+        cases, setup, scratch_path=tmp_path, mode=mode, jobreport_path="/opt/jr"
+    )
+
+    script = Path(slurm_job.path).read_text()
+    lines = script.splitlines()
+    assert Path(slurm_job.path).name == f"{mode}_microhh_20x.sbatch"
+    assert "#SBATCH --nodes=5" in lines
+    assert "#SBATCH --gpus-per-node=4" in lines
+    assert 'NODES=($(scontrol show hostnames "$SLURM_JOB_NODELIST"))' in lines
+    assert "GPUS_PER_NODE=4" in lines
+    for case in cases:
+        assert f'    "{case.scratch_path}"' in lines
+    assert '    local node="${NODES[$((i / GPUS_PER_NODE))]}"' in lines
+    assert "--exclusive --nodes=1 --ntasks=1" in script
+    assert '--nodelist="$node"' in script
+    assert "--cpus-per-task=72 --gres=gpu:1" in script
+    assert "for i in {0..19}; do" in lines
+
+    srun_lines = [line for line in lines if line.lstrip().startswith("srun ")]
+    assert len(srun_lines) == len(phases)
+    for srun_line, phase in zip(srun_lines, phases):
+        assert f'--output="$dir/{phase}_microhh_%j.out"' in srun_line
+        assert srun_line.endswith(f"./microhh {phase} test") or srun_line.endswith(
+            f"./microhh {phase} test || return 1"
+        )
+    # Only the last phase is wrapped by jobreport; earlier ones stop the case
+    assert "/opt/jr -- ./microhh run test" in srun_lines[-1]
+    for srun_line in srun_lines[:-1]:
+        assert srun_line.endswith("|| return 1")
+        assert "/opt/jr" not in srun_line
+
+    # The job fails if any case fails
+    assert '    wait "$pid" || status=1' in lines
+    assert lines[-1] == "exit $status"
+
+
+def test_multi_run_script_rejects_more_cases_than_gpus(tmp_path: Path) -> None:
+    cases = _make_multi_node_cases(tmp_path, 9)
+
+    with pytest.raises(ValueError, match="9 cases exceed the 8 GPUs"):
+        pre.create_multi_run_script(
+            cases, _make_multi_node_setup(nodes=2), scratch_path=tmp_path
+        )
+
+
+def test_multi_run_script_warns_about_idle_gpus(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    cases = _make_multi_node_cases(tmp_path, 6)
+
+    with caplog.at_level(logging.WARNING, logger=_LOGGER_NAME):
+        pre.create_multi_run_script(
+            cases, _make_multi_node_setup(nodes=2), scratch_path=tmp_path
+        )
+
+    assert any("use only 6 of the 8" in r.getMessage() for r in _warnings(caplog))
+
+
+def test_multiple_cases_require_gpus_per_node(tmp_path: Path) -> None:
+    case = _make_case(tmp_path)
+
+    with pytest.raises(ValueError, match="gpus_per_node is required"):
+        pre._get_microhh_run_commands(
+            [case, case], mode="restart", cpus_per_task_per_case=4
+        )
+
+
+def test_multi_run_script_with_one_case_runs_in_case_directory(tmp_path: Path) -> None:
     # Regression: with a single case, the sbatch script runs from the shared
     # scratch directory, so MicroHH could not find the case INI file. Without
     # --cpus-per-task, Slurm bound MicroHH to one of the cores of the GPU.
@@ -253,7 +357,7 @@ def test_run_4x_script_with_one_case_runs_in_case_directory(tmp_path: Path) -> N
 
     setup = _make_gpu_setup()
 
-    slurm_job = pre.create_run_4x_script(
+    slurm_job = pre.create_multi_run_script(
         [case], setup, scratch_path=tmp_path, mode="restart"
     )
 
