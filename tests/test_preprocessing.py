@@ -56,10 +56,10 @@ def test_missing_wallclock_limit_is_set_from_slurm_run_time(
     alps_setup = _make_setup("03:20:00")
 
     with caplog.at_level(logging.INFO, logger=_LOGGER_NAME):
-        pre._ensure_wallclock_limit(case, alps_setup)
+        pre._sync_wallclock_limit(case, alps_setup)
         # The written value must compare equal to the Slurm run time when the
         # case is set up again.
-        pre._ensure_wallclock_limit(case, alps_setup)
+        pre._sync_wallclock_limit(case, alps_setup)
 
     expected = 12000.0 / 3600.0
     assert case.config["master"]["wallclocklimit"] == expected
@@ -70,33 +70,59 @@ def test_missing_wallclock_limit_is_set_from_slurm_run_time(
     assert not _warnings(caplog)
 
 
-def test_shorter_slurm_run_time_logs_warning(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+@pytest.mark.parametrize(
+    ("old_limit", "run_time", "expected"),
+    [
+        ("3", "24:00:00", 24.0),
+        ("12", "06:00:00", 6.0),
+        ("soon", "06:00:00", 6.0),
+    ],
+)
+def test_existing_wallclock_limit_follows_slurm_run_time(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    old_limit: str,
+    run_time: str,
+    expected: float,
 ) -> None:
-    case = _make_case(tmp_path, wallclocklimit="12")
-    ini_before = case.ini_file_path.read_text()
+    # Regression: the limit of an earlier, shorter run stopped a longer one.
+    case = _make_case(tmp_path, wallclocklimit=old_limit)
 
     with caplog.at_level(logging.INFO, logger=_LOGGER_NAME):
-        pre._ensure_wallclock_limit(case, _make_setup("06:00:00"))
+        pre._sync_wallclock_limit(case, _make_setup(run_time))
 
-    warnings = _warnings(caplog)
-    assert len(warnings) == 1
-    assert "shorter than 'wallclocklimit'" in warnings[0].getMessage()
-    assert case.ini_file_path.read_text() == ini_before
-
-
-def test_longer_slurm_run_time_keeps_existing_limit(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    case = _make_case(tmp_path, wallclocklimit="0.25")
-    ini_before = case.ini_file_path.read_text()
-
-    with caplog.at_level(logging.INFO, logger=_LOGGER_NAME):
-        pre._ensure_wallclock_limit(case, _make_setup("06:00:00"))
-
+    assert case.config["master"]["wallclocklimit"] == expected
+    assert Namelist(case.ini_file_path)["master"]["wallclocklimit"] == expected
     assert not _warnings(caplog)
-    assert case.config["master"]["wallclocklimit"] == 0.25
-    assert case.ini_file_path.read_text() == ini_before
+
+
+def test_unchanged_wallclock_limit_does_not_rewrite_ini(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = _make_case(tmp_path, wallclocklimit="6")
+
+    def fail(*args: object, **kwargs: object) -> None:
+        pytest.fail("The INI file must not be rewritten.")
+
+    monkeypatch.setattr(case, "modify_ini", fail)
+    pre._sync_wallclock_limit(case, _make_setup("06:00:00"))
+
+
+def test_short_run_time_removes_existing_wallclock_limit(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    case = _make_case(tmp_path, wallclocklimit="24")
+
+    with caplog.at_level(logging.INFO, logger=_LOGGER_NAME):
+        pre._sync_wallclock_limit(case, _make_setup("00:30:00"))
+
+    on_disk = Namelist(case.ini_file_path)
+    assert case.config.get("master", "wallclocklimit", None) is None
+    assert on_disk.groups == {
+        "master": {"npx": 1, "npy": 1},
+        "time": {"starttime": 0, "endtime": 3600},
+    }
+    assert len(_warnings(caplog)) == 1
 
 
 def test_minimum_run_time_sets_wallclock_limit(
@@ -105,7 +131,7 @@ def test_minimum_run_time_sets_wallclock_limit(
     case = _make_case(tmp_path)
 
     with caplog.at_level(logging.INFO, logger=_LOGGER_NAME):
-        pre._ensure_wallclock_limit(case, _make_setup("02:00:00"))
+        pre._sync_wallclock_limit(case, _make_setup("02:00:00"))
 
     assert case.config["master"]["wallclocklimit"] == 2.0
     assert not _warnings(caplog)
@@ -119,20 +145,13 @@ def test_short_run_time_is_not_set(
     ini_before = case.ini_file_path.read_text()
 
     with caplog.at_level(logging.INFO, logger=_LOGGER_NAME):
-        pre._ensure_wallclock_limit(case, _make_setup(run_time))
+        pre._sync_wallclock_limit(case, _make_setup(run_time))
 
     warnings = _warnings(caplog)
     assert len(warnings) == 1
-    assert "Not setting 'wallclocklimit'" in warnings[0].getMessage()
+    assert "Not using 'wallclocklimit'" in warnings[0].getMessage()
     assert case.config.get("master", "wallclocklimit", None) is None
     assert case.ini_file_path.read_text() == ini_before
-
-
-def test_non_numeric_wallclock_limit_raises(tmp_path: Path) -> None:
-    case = _make_case(tmp_path, wallclocklimit="soon")
-
-    with pytest.raises(ValueError, match="wallclocklimit"):
-        pre._ensure_wallclock_limit(case, _make_setup("06:00:00"))
 
 
 def _make_gpu_setup(

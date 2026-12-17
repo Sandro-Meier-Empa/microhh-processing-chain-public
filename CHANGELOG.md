@@ -1,5 +1,16 @@
 # Changelog
 
+## 2026-12-16
+
+### Changed
+
+- `PreProcessing.validate()` and `preprocessing.create_run_4x_script()` always
+  set `[master] wallclocklimit` to the Slurm run time of the Alps setup. Before,
+  an existing value was kept, so the limit of a short test run stopped a longer
+  run of the same case early. A value set by hand is overwritten as well. For
+  Slurm run times shorter than 2 h the setting is removed and a warning is
+  logged.
+
 ## 2026-12-15
 
 ### Fixed
