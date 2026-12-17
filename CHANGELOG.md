@@ -11,6 +11,18 @@
 
 ### Changed
 
+- `preprocessing.create_run_4x_script()` is renamed to
+  `preprocessing.create_multi_run_script()` and runs any number of cases up to
+  `nodes * gpus_per_node` of the Alps setup in a single Slurm job, one case per
+  GPU, e.g. 20 cases on 5 nodes with 4 GPUs. The whole job counts as one job
+  towards the Slurm job limit. Before, it ran exactly 4 cases on one node.
+  - Each `srun` step is pinned to its node with `--nodelist`, so Slurm cannot
+    stack steps on one node and leave others idle.
+  - The phases of each case run one after another, independently of the other
+    cases. A failed phase skips the remaining phases of that case only, and
+    the job exits with a non-zero status if any case failed.
+  - Fewer cases than allocated GPUs log a warning; more cases raise a
+    `ValueError`.
 - `WindProcessing.create_2d_wind()` saves only `u` and `v` in `wind_2D.nc`, as
   compressed float32, which makes the file about 5 times smaller. `speed` and
   `direction` are derived from `u` and `v` when an existing file is loaded, so
