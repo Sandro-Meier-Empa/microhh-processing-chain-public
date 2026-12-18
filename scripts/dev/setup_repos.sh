@@ -47,7 +47,7 @@ clone_or_update () {
 clone_or_update https://gitlab.empa.ch/abt503/general-tools/cscs.git cscs
 clone_or_update https://gitlab.com/empa503/remote-sensing/ddeq.git ddeq ddeq-gui-refactored
 clone_or_update https://github.com/microhh/microhhpy.git microhhpy
-clone_or_update https://gitlab.com/empa503/general-tools/u-cat.git u-cat ucat-bugfix
+clone_or_update https://gitlab.com/empa503/general-tools/u-cat.git u-cat
 clone_or_update https://github.com/LS2D/LS2D LS2D
 
 # Install in editable mode.
