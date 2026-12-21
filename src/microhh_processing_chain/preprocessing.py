@@ -47,9 +47,7 @@ _SOIL_INPUT_FIELDS = frozenset({"index_soil", "root_frac", "t_soil", "theta_soil
 # MicroHH treats the wall clock limit as reached once less than 10 minutes remain
 # (hardcoded in Master::at_wall_clock_limit).
 _MICROHH_WALLCLOCK_MARGIN = pd.Timedelta(minutes=10)
-# Only set wallclocklimit for runs long enough that this reserve costs a small part
-# of the run (at most 1/12 at the threshold).
-_MIN_RUN_TIME_FOR_WALLCLOCK = pd.Timedelta(hours=2)
+_WALLCLOCK_TOLERANCE_HOURS = 1.0 / 3600.0
 
 
 def _is_switch_active(value: object) -> bool:
@@ -57,54 +55,62 @@ def _is_switch_active(value: object) -> bool:
     return bool(value) and value != "0" and value != 0 and str(value).lower() != "false"
 
 
-def _sync_wallclock_limit(case: init.Case, alps_setup: cscs.AlpsSetup) -> None:
+def _sync_wallclock_limit(
+    case: init.Case,
+    alps_setup: cscs.AlpsSetup,
+    wallclock_limit: Optional[float] = None,
+) -> None:
     """Set ``[master] wallclocklimit`` of a case to the Slurm run time.
 
     MicroHH writes restart files and stops once less than 10 minutes of
     ``wallclocklimit`` [h] remain. Without the setting, a job that reaches the
     Slurm time limit is killed without writing restart files at that point.
 
-    An existing value is overwritten, so that the limit of an earlier run of the
-    same case does not stop a longer one. For Slurm run times shorter than 2 h
-    the setting is removed and a warning is logged, because such runs would lose
-    a large part of their time to the 10 minute reserve.
+    The limit is always written to the INI file, replacing any value in it,
+    so that the limit of an earlier run of the same case does not stop a
+    longer one: the Slurm run time of ``alps_setup``, or ``wallclock_limit``
+    if given. The INI file is not rewritten if it already holds this value. A
+    warning is logged when the limit is longer than the Slurm run time,
+    because Slurm then kills the job before MicroHH writes restart files, or
+    when it is not longer than the 10 minute reserve, because MicroHH then
+    stops at once.
 
     Args:
-        case: Case whose INI file is updated if the value changes.
+        case: Case whose INI file is updated.
         alps_setup: Slurm setup providing the requested run time.
+        wallclock_limit: Limit [h] to use instead of the Slurm run time.
     """
-    slurm_time = pd.to_timedelta(alps_setup.run_time)
+    slurm_hours = pd.to_timedelta(alps_setup.run_time).total_seconds() / 3600.0
+    limit_hours = slurm_hours if wallclock_limit is None else float(wallclock_limit)
     old_limit = case.config.get("master", "wallclocklimit", None)
 
-    if slurm_time < _MIN_RUN_TIME_FOR_WALLCLOCK:
-        if old_limit is not None:
-            case.modify_ini({"master": {"wallclocklimit": None}})
-            logger.info(
-                "Removed 'wallclocklimit' (%s h) of %s.", old_limit, case.full_name
-            )
+    if limit_hours > slurm_hours + _WALLCLOCK_TOLERANCE_HOURS:
         logger.warning(
-            "Not using 'wallclocklimit' for %s: the Slurm run time (%s) is "
-            "shorter than %s, and MicroHH stops once less than %s of "
-            "'wallclocklimit' remain. Slurm will kill the job if it does not "
-            "finish in time. Request at least %s if restart files are needed at "
-            "the time limit.",
-            case.full_name,
+            "The Slurm run time (%s, %g h) is shorter than 'wallclocklimit' "
+            "(%g h) of %s. Slurm will kill the job before MicroHH writes "
+            "restart files.",
             alps_setup.run_time,
-            _MIN_RUN_TIME_FOR_WALLCLOCK,
-            _MICROHH_WALLCLOCK_MARGIN,
-            _MIN_RUN_TIME_FOR_WALLCLOCK,
+            slurm_hours,
+            limit_hours,
+            case.full_name,
         )
+    if limit_hours * 3600.0 <= _MICROHH_WALLCLOCK_MARGIN.total_seconds():
+        logger.warning(
+            "'wallclocklimit' of %s is %g h, not more than the %s MicroHH keeps "
+            "in reserve. MicroHH will stop at its first check.",
+            case.full_name,
+            limit_hours,
+            _MICROHH_WALLCLOCK_MARGIN,
+        )
+
+    if old_limit == limit_hours:
         return
 
-    slurm_hours = slurm_time.total_seconds() / 3600.0
-    if old_limit == slurm_hours:
-        return
-
-    case.modify_ini({"master": {"wallclocklimit": slurm_hours}})
+    case.modify_ini({"master": {"wallclocklimit": limit_hours}})
     logger.info(
         "Setting 'wallclocklimit' of %s to %g h (Slurm run time %s), before: %s.",
         case.full_name,
-        slurm_hours,
+        limit_hours,
         alps_setup.run_time,
         "not set" if old_limit is None else f"{old_limit} h",
     )
@@ -176,6 +182,7 @@ class PreProcessing:
 
         self._validated = False
         self._restart_time: Optional[int] = None
+        self._wallclock_limit: Optional[float] = None
 
     def _get_microhh_executable_path(self) -> Path:
         """Resolve the MicroHH executable path from a file or containing directory."""
@@ -284,10 +291,10 @@ class PreProcessing:
             before :meth:`stage_required_files` and :meth:`create_run_script`,
             because both rely on the normalized INI file.
 
-            ``[master] wallclocklimit`` is set to the Slurm run time of the Alps
-            setup if it is at least 2 h, so that MicroHH writes restart files
-            and stops before the job is killed. For shorter run times it is
-            removed and a warning is logged. An existing value is overwritten.
+            ``[master] wallclocklimit`` is set to the Slurm run time of the
+            Alps setup, so that MicroHH writes restart files and stops before
+            the job is killed, or to the value given to
+            :meth:`set_wallclock_limit`.
 
             The INI file is checked against the MicroHH version of the
             executable, read from the MicroHH source code at the commit the
@@ -302,6 +309,23 @@ class PreProcessing:
 
         self._check_ini_setup_valid()
         self._validated = True
+
+    def set_wallclock_limit(self, hours: Optional[float]) -> None:
+        """Override the ``[master] wallclocklimit`` written by :meth:`validate`.
+
+        Args:
+            hours: Limit [h] instead of the Slurm run time of the Alps setup,
+                or None to use the Slurm run time again. If the case is already
+                validated, the INI file is updated at once.
+
+        Raises:
+            ValueError: If ``hours`` is not positive.
+        """
+        if hours is not None and hours <= 0:
+            raise ValueError(f"'hours' must be positive, not {hours}.")
+        self._wallclock_limit = hours
+        if self._validated:
+            _sync_wallclock_limit(self.case, self.alps_setup, hours)
 
     def stage_required_files(
         self,
@@ -440,6 +464,71 @@ class PreProcessing:
 
             ensure_binary_precision(file, shape, dtype.type)
 
+    def get_restart_time(self, target: Optional[float] = None) -> float:
+        """Return the latest restart time [s] available in the case directory.
+
+        If target is provided, only restart times less than or equal to the
+        target will be considered.
+
+        Args:
+            target: Optional target time in seconds. If provided, only restart
+            times less than or equal to this value will be considered.
+        """
+        iotimeprec = self.case.config.get("time", "iotimeprec", 0) or 0
+        times = sorted(
+            int(p.suffix[1:]) * 10**iotimeprec
+            for p in Path(self.case.directory).glob("time.*")
+            if p.suffix[1:].isdigit()
+        )
+        if target is not None:
+            times = [t for t in times if t <= target]
+        if not times:
+            raise FileNotFoundError(
+                f"No usable time.* restart files in {self.case.directory}"
+            )
+        return times[-1]
+
+    def prepare_restart_simulation(
+        self,
+        restart_case: init.Case,
+        restart_time: int,
+        overwrite: bool = False,
+        start_jobs: bool = False,
+        wait: bool = False,
+    ) -> None:
+        """Prepare the case for running a restart MicroHH simulation.
+
+        Args:
+            restart_case: The case from which to restart.
+                Must have the same name as the current case.
+            restart_time: Time in seconds from which the simulation is restarted.
+                Must match the start time in the .ini file.
+            overwrite: Whether to overwrite existing files.
+            start_jobs: Whether to start the simulation after
+                preparation.
+            wait: Whether to wait for the job to finish before
+                returning.
+        """
+        # Check if .ini file has been updated for restart
+        self._check_restart_ini_updated(restart_time)
+
+        # check if the .ini setup is valid
+        self._check_ini_setup_valid()
+
+        # copy microHH to directory
+        self._copy_executable()
+
+        # copy microHH restart files
+        restart_str = self.get_restart_str(restart_time)
+        self.stage_restart_files(origin=restart_case.directory, timestr=restart_str)
+
+        # Create bash script if it does not exist
+        self.slurm_job = self.create_run_script(overwrite, mode=RunMode.RERUN)
+
+        if start_jobs:
+            # Launch the job on alps
+            self.start_simulation(wait)
+
     def _check_restart_ini_updated(self, restart_time: int) -> None:
         """Check if the .ini file has been updated for a restart simulation.
 
@@ -575,7 +664,7 @@ class PreProcessing:
         """
         self._check_ini_content()
         self._adjust_mpi_settings()
-        _sync_wallclock_limit(self.case, self.alps_setup)
+        _sync_wallclock_limit(self.case, self.alps_setup, self._wallclock_limit)
         self._check_ini_compatibility()
         self._check_grid_match()
         self._check_nodes_match()
@@ -959,6 +1048,7 @@ class PreProcessing:
             return
 
         if self.case.config.get("source", "swsource", "0") == "3d":
+            self._check_3d_source_list()
             self._check_3d_source_files()
             return
 
@@ -969,10 +1059,29 @@ class PreProcessing:
         self._check_tdep_source_location()
         self._check_tdep_source_strength()
 
-    def _check_3d_source_files(self) -> None:
-        """Check that all required 3D emission files are present."""
+    def _check_3d_source_list(self) -> None:
+        """Check that the sourcelist of 3D sources has no heat or moisture names.
+
+        The emission temperature 'te' and humidity 'qe' are read with ``swheat``
+        and ``swmoisture``, not as tracers of the sourcelist.
+
+        Raises:
+            ValueError: If 'te' or 'qe' is in the sourcelist.
+        """
         source_names = utils.object_to_list(
             self.case.config.get("source", "sourcelist", [])
+        )
+        if any(name in source_names for name in ["te", "qe"]):
+            raise ValueError(
+                "The source names 'te' and 'qe' are not accepted in the "
+                "'sourcelist' of 3D sources. Use the 'swheat' and 'swmoisture' "
+                "switches instead."
+            )
+
+    def _check_3d_source_files(self) -> None:
+        """Check that all required 3D emission files are present."""
+        source_names = list(
+            utils.object_to_list(self.case.config.get("source", "sourcelist", []))
         )
         # source_3d.cxx reads the emitted mass flux "me" for both switches, the
         # emission temperature "te" with swheat and humidity "qe" with swmoisture.
@@ -1575,7 +1684,8 @@ def _get_single_run_command(
     Args:
         phases: list of MicroHH phases to execute (e.g. ["init", "run"]).
         case: The case to run.
-        jobreport_path: Optional jobreport wrapper for the run phase.
+        jobreport_path: Optional jobreport wrapper for the run phase. Its
+            report is printed into the job output after the run.
         cpus_per_task: CPU cores of the srun step. ``None`` leaves out
             ``--cpus-per-task``; Slurm then binds a step with one task to one
             core.
@@ -1596,6 +1706,11 @@ def _get_single_run_command(
         else:
             cmd = f"{srun_prefix} {executable} {phase} {case.name}"
         commands.append(cmd)
+    if jobreport_path:
+        # Not reached when Slurm kills the job; then run it by hand.
+        commands.append(
+            f"{jobreport_path} print {case.scratch_path}/jobreport_${{SLURM_JOB_ID}}"
+        )
     return commands
 
 
@@ -1651,7 +1766,7 @@ def _get_multi_run_commands(
             "    local step_args=(--exclusive --nodes=1 --ntasks=1"
             ' --nodelist="$node"'
             f" --cpus-per-task={cpus_per_task_per_case}"
-            ' --gres=gpu:1 --chdir="$dir")',
+            ' --gres=gpu:1 --cpu-bind=none --chdir="$dir")',
         ]
     )
 
@@ -1698,8 +1813,10 @@ def create_multi_run_script(
     alps_setup: cscs.AlpsSetup,
     scratch_path: Union[str, Path],
     mode: Union[RunMode, str] = RunMode.RUN,
+    job_name: Optional[str] = None,
     overwrite: bool = False,
     jobreport_path: Optional[str] = None,
+    wallclock_limit: Optional[float] = None,
 ) -> cscs.SlurmJob:
     """Create a SLURM script that runs prepared simulations on GPU nodes.
 
@@ -1709,8 +1826,7 @@ def create_multi_run_script(
     All cases must share the same case name.
 
     ``[master] wallclocklimit`` in the INI file of each case is set to the Slurm
-    run time of `alps_setup` if it is at least 2 h. For shorter run times it is
-    removed and a warning is logged. An existing value is overwritten.
+    run time of `alps_setup`, or to `wallclock_limit` [h] if given.
 
     Args:
         cases: Prepared cases to run.
@@ -1718,8 +1834,12 @@ def create_multi_run_script(
         scratch_path: Working directory of the job, where the sbatch script is
             written.
         mode: Run mode passed to MicroHH, see :class:`RunMode`.
+        job_name: Name of the Slurm job. Defaults to
+            ``{mode}_microhh_{number of cases}x``.
         overwrite: Whether to overwrite an existing sbatch script.
         jobreport_path: Optional jobreport wrapper for the last phase.
+        wallclock_limit: ``[master] wallclocklimit`` [h] instead of the
+            Slurm run time.
 
     Returns:
         Job handle of the sbatch script.
@@ -1752,7 +1872,7 @@ def create_multi_run_script(
 
     # The shared setup can differ from the one each case was validated with.
     for case in cases:
-        _sync_wallclock_limit(case, alps_setup)
+        _sync_wallclock_limit(case, alps_setup, wallclock_limit)
 
     master_job_file = Path(scratch_path, f"{run_mode}_microhh_{ncases}x.sbatch")
 
@@ -1764,10 +1884,13 @@ def create_multi_run_script(
         jobreport_path=jobreport_path,
     )
 
+    if job_name is None:
+        job_name = f"{run_mode}_microhh_{ncases}x"
+
     if not master_job_file.exists() or overwrite:
         slurm_job = alps_setup.create_sbatch_script(
             commands=commands,
-            job_name=f"{run_mode}_microhh_{ncases}x",
+            job_name=job_name,
             file_path=master_job_file,
             scratch_path=scratch_path,
         )

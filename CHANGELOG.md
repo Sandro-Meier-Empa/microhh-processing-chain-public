@@ -1,5 +1,37 @@
 # Changelog
 
+## 2026-12-21
+
+### Added
+
+- `PreProcessing.set_wallclock_limit()` sets the `[master] wallclocklimit`
+  that `validate()` writes, instead of the Slurm run time;
+  `create_multi_run_script()` takes `wallclock_limit` for the same purpose.
+- `create_multi_run_script()` takes `job_name`. It defaults to
+  `{mode}_microhh_{number of cases}x` as before.
+- With `jobreport_path`, the script of a single case (`create_run_script()`)
+  prints the job report into the job output after the run.
+- `PreProcessing.get_restart_time()` returns the latest restart time in the
+  case directory, optionally not after a target time, and
+  `PreProcessing.prepare_restart_simulation()` checks the case, copies the
+  executable and restart files and writes the job script of a restart.
+- `PreProcessing.validate()` raises a `ValueError` if the `sourcelist` of 3D
+  sources contains `te` or `qe`, which MicroHH reads with `swheat` and
+  `swmoisture` instead.
+
+### Changed
+
+- `PreProcessing.validate()` and `create_multi_run_script()` set `[master]
+  wallclocklimit` for every Slurm run time, also below 2 h, instead of
+  removing it. A warning is logged when it is longer than the Slurm run time
+  or not longer than the 10 minute reserve of MicroHH.
+- The `srun` steps of `create_multi_run_script()` run with `--cpu-bind=none`.
+
+### Fixed
+
+- `PreProcessing.validate()` no longer adds `me`, `te` or `qe` to the
+  `sourcelist` of a 3D source case while it checks the emission files.
+
 ## 2026-12-17
 
 ### Added
