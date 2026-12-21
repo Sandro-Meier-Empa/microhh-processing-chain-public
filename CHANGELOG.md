@@ -1,5 +1,30 @@
 # Changelog
 
+## 2026-12-21
+
+### Added
+
+- `InitialBoundaryConditions` and `init_icbc()` take `n_av`, the number of
+  grid points (+/-) over which ERA5 and CAMS are averaged horizontally.
+  `InitialBoundaryConditions.era5` and `cams_eac4` also accept the 3D dataset
+  of `ls2d.read_era5_arco()` (Google ARCO) or a column dataset already on the
+  LES grid.
+- `InitialBoundaryConditions.dedicated_co2_tracers`: extra CO2 tracers that
+  get zero nudging and inflow profiles.
+- `misc.propene_equivalent_weights()` and the OH rate constants
+  `K_OH_CAMS_EAC4` and `K_OH_CAMS_GLOB`.
+- `CamsGlobInventoryPaths.hcho()` returns the formaldehyde files, and
+  `vocs_weights()` the VOC weights.
+
+### Changed
+
+- VOCs are lumped into the MicroHH species `c3h6` with their OH reactivity
+  relative to propene, for the CAMS EAC4 initial and boundary conditions and
+  the CAMS-GLOB emissions. Before, every VOC counted with weight 1.
+  Formaldehyde is not lumped, as it is its own species.
+- The `lumping_*` arguments of `CamsGlobInventoryPaths` take a dictionary of
+  species to weights as well as a list (weight 1 each).
+
 ## 2026-12-17
 
 ### Added
@@ -227,11 +252,31 @@
   source strengths in kg s-1, to `0`: `ndecimals=1` turned 0.0278 kg s-1 into
   `strength=0.0`. float32 input is formatted without precision artifacts
   (`0.1` instead of `0.100000001490116`).
+- Start/end dates that are not on a whole hour no longer produce zero or
+  misaligned photolysis rates. Dates must lie on the 15 min TUV grid;
+  otherwise a `ValueError` is raised.
 
 ### Changed
 
 - **Breaking:** `utils.to_comma_separated_list()` takes `nsignificant`
   (significant digits) instead of `ndecimals` (decimal places).
+- TUV photolysis rates are computed by the new `case_input.calc_tuv_photolysis()`
+  instead of `microhhpy.chem.calc_tuv_photolysis()`. Results are identical, but
+  each call runs in its own temporary directory, so parallel runs and stale
+  `microh.txt` files from earlier runs can no longer mix up results.
+- `InitialBoundaryConditions.calc_photolysis_rates()` now raises `TuvError` by
+  default if TUV fails or returns missing/non-finite rates (previously these
+  were silently set to zero). Pass `raise_on_error=False` for the old
+  behaviour, and `suppress_stdout=False` to show the TUV console output.
+- `init_icbc()` `start_date`/`end_date` are UTC (model second zero, matching
+  `[time] datetime_utc`); they were documented as local time. `utc_offset` is
+  now the offset of local standard time (no daylight saving time) and defaults
+  to `None`, which determines it from the time zone at the domain centre
+  (`case_input.local_standard_utc_offset()`, requires the new dependency
+  `timezonefinder`). Use `InitialBoundaryConditions.to_local_standard_time()`
+  for inputs defined in local time, e.g. the CORSO emission profiles.
+- `sources.create_strength_profiles()` takes `utc_offset` to give the schedule
+  clock times in local standard time (default `0.0`, unchanged behaviour).
 
 ### Added
 
@@ -242,6 +287,8 @@
   time is shorter. Nothing is set for Slurm run times shorter than 2 h, because
   MicroHH stops once less than 10 minutes of `wallclocklimit` remain; a warning
   is logged instead.
+- Tests for the TUV photolysis wrapper (`tests/test_case_input_tuv.py`). Set
+  `TUV_PATH` to also run them against a compiled TUV.
 
 ## 2026-11-16
 
@@ -259,6 +306,14 @@
 
 - Line sources (non-zero `line_x/y/z`) are rejected by the export, since a
   `PlumeColumn` file records one emission point.
+
+## 2026-10-29
+
+### Fixed
+
+- `io.open_initial_cond()` no longer fails on cases with a land-surface model.
+  The `soil` group's `z` dimension clashed with the atmospheric `z` of the root
+  group; it is now renamed to `z_soil`.
 
 ## 2026-10-14
 

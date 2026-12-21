@@ -1,13 +1,16 @@
 """Generate MicroHH initial, boundary, surface, and forcing inputs."""
 
+import copy
 import logging
 import os
 import shutil
 import stat
+import subprocess
 import tempfile
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional, Union
+from zoneinfo import ZoneInfo
 
 import ls2d
 import microhhpy
@@ -16,14 +19,218 @@ import microhhpy.utils
 import numpy as np
 import pandas as pd
 import xarray as xr
+from microhhpy.chem.tuv import (
+    create_tuv_input,
+    read_tuv,
+)
+from microhhpy.constants import xm_cams
+from microhhpy.utils import get_data_file
+from timezonefinder import TimezoneFinder
 
 from microhh_processing_chain import initialisation as init
 from microhh_processing_chain import spatial
+from microhh_processing_chain.misc import K_OH_CAMS_EAC4, propene_equivalent_weights
 
 logger = logging.getLogger(__name__)
 
 FloatType = Union[type[np.float32], type[np.float64]]
+
+# ERA5 can come from CDS/MARS (``ls2d.Read_era5``) or from Google ARCO
+# (``ls2d.read_era5_arco()``, a 3D dataset). Both may also be passed as a
+# column dataset that is already on the LES grid (``get_les_input()`` or
+# ``ls2d.create_column_input()`` output).
+Era5Source = Union[ls2d.Read_era5, xr.Dataset]
+CamsSource = Union[ls2d.Read_cams, xr.Dataset]
+
 NUDGEFAC_MIN = 1e-6
+
+TUV_NAME = "microh"  # TUV requires exactly six characters.
+# microhhpy's TUV input writer fixes the output interval to 15 min (nt = 4/hour).
+TUV_STEP = timedelta(minutes=15)
+TUV_RATE_COLUMNS = (
+    "jo31d",
+    "jh2o2",
+    "jno2",
+    "jno3",
+    "jn2o5",
+    "jch2or",
+    "jch2om",
+    "jch3o2h",
+)
+# Everything TUV reads relative to its working directory, besides INPUTS/.
+_TUV_SHARED_ENTRIES = ("DATAE1", "DATAJ1", "DATAS1", "helpin")
+
+
+class TuvError(RuntimeError):
+    """Raised when TUV fails or returns incomplete photolysis rates."""
+
+
+def _midnight(time: datetime) -> datetime:
+    """Return 00:00 of the day of ``time``."""
+    return time.replace(hour=0, minute=0, second=0, microsecond=0)
+
+
+def _tuv_day_windows(
+    start: datetime, end: datetime
+) -> list[tuple[datetime, float, float]]:
+    """Split a period into per-day TUV runs of (day, tstart [h], tstop [h])."""
+    hour = timedelta(hours=1)
+    windows = []
+    day = _midnight(start)
+    while day < end:
+        next_day = day + timedelta(days=1)
+        tstart = (max(start, day) - day) / hour
+        tstop = (min(end, next_day) - day) / hour
+        windows.append((day, tstart, tstop))
+        day = next_day
+    return windows
+
+
+def _tail(text: str, n_lines: int = 20) -> str:
+    """Return the last lines of a console output."""
+    return "\n".join(text.strip().splitlines()[-n_lines:])
+
+
+def calc_tuv_photolysis(
+    tuv_path: Union[Path, str],
+    start_date: datetime,
+    end_date: datetime,
+    lon: float,
+    lat: float,
+    input_file: Optional[Union[Path, str]] = None,
+    suppress_stdout: bool = True,
+    raise_on_error: bool = True,
+) -> pd.DataFrame:
+    """Calculate photolysis rates with TUV for one location and period.
+
+    Replaces ``microhhpy.chem.calc_tuv_photolysis``. It uses the same input
+    file and reader, but checks the TUV exit code and output. Each call runs
+    in its own temporary directory, so parallel runs and stale output files
+    from earlier runs cannot mix up results.
+
+    Args:
+        tuv_path: TUV root directory containing the compiled ``tuv`` binary
+            and the ``DATA*`` directories, e.g. ``.../TUV/V5.4``.
+        start_date: Start in UTC (the base input uses ``tmzone = 0``). Must
+            lie on the 15 min TUV grid.
+        end_date: End in UTC, on the 15 min TUV grid.
+        lon: Longitude [deg east].
+        lat: Latitude [deg north].
+        input_file: TUV base input. Defaults to microhhpy's
+            ``microhh_tuv.base``; only date, time and location are replaced.
+        suppress_stdout: Hide the TUV console output. It is still captured
+            and included in error messages.
+        raise_on_error: Raise :class:`TuvError` if TUV exits with an error,
+            writes no or unreadable output, or returns missing/non-finite
+            rates. If False, log a warning and set the affected rates to zero.
+
+    Returns:
+        Solar zenith angle [deg] and photolysis rates [s-1], indexed by UTC
+        time at 15 min intervals from ``start_date`` to ``end_date``.
+
+    Raises:
+        FileNotFoundError: If the ``tuv`` binary does not exist.
+        ValueError: If the period is empty or not on the 15 min grid.
+        TuvError: If ``raise_on_error`` and TUV fails.
+    """
+    tuv_path = Path(tuv_path)
+    executable = tuv_path / "tuv"
+    if not executable.is_file():
+        raise FileNotFoundError(f"TUV executable not found: {executable}")
+    if input_file is None:
+        input_file = get_data_file("microhh_tuv.base")
+
+    start, end = start_date, end_date
+    if end <= start:
+        raise ValueError(f"end_date ({end}) must be after start_date ({start}).")
+    for label, value in (("start_date", start), ("end_date", end)):
+        if (value - _midnight(value)) % TUV_STEP:
+            raise ValueError(
+                f"{label} ({value}) must be on the 15 min TUV output grid; "
+                "otherwise the rates do not line up with the model time."
+            )
+
+    def fail(message: str) -> None:
+        if raise_on_error:
+            raise TuvError(message)
+        logger.warning(message)
+
+    daily: list[pd.DataFrame] = []
+    with tempfile.TemporaryDirectory(prefix="tuv_") as tmp:
+        # TUV reads INPUTS/<name> and DATA*/ relative to its working directory
+        # and writes ../<name>.txt, so run it from <tmp>/run.
+        run_dir = Path(tmp) / "run"
+        (run_dir / "INPUTS").mkdir(parents=True)
+        for entry in _TUV_SHARED_ENTRIES:
+            (run_dir / entry).symlink_to(tuv_path / entry)
+        output_file = Path(tmp) / f"{TUV_NAME}.txt"
+
+        for day, tstart, tstop in _tuv_day_windows(start, end):
+            run_label = f"TUV run for {day:%Y-%m-%d} {tstart:g}-{tstop:g} h UTC"
+            logger.debug("Starting %s", run_label)
+            output_file.unlink(missing_ok=True)
+            create_tuv_input(
+                input_file,
+                run_dir / "INPUTS" / TUV_NAME,
+                TUV_NAME,
+                day.year,
+                day.month,
+                day.day,
+                tstart,
+                tstop,
+                lon,
+                lat,
+            )
+            # Answers to TUV's interactive prompts (input file, output name).
+            result = subprocess.run(
+                [str(executable)],
+                input=f"\n{TUV_NAME}\n\n{TUV_NAME}\n\n",
+                cwd=run_dir,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            # stderr last: Fortran runtime errors must survive _tail().
+            console = result.stdout + result.stderr
+            if not suppress_stdout:
+                print(result.stdout, result.stderr, sep="", end="")
+
+            if result.returncode != 0:
+                fail(
+                    f"{run_label} exited with code {result.returncode}. "
+                    f"TUV output:\n{_tail(console)}"
+                )
+            if not output_file.is_file():
+                # Console output was already reported for a non-zero exit code.
+                details = "" if result.returncode else f"\n{_tail(console)}"
+                fail(f"{run_label} wrote no output.{details}")
+                continue
+            try:
+                daily.append(read_tuv(output_file, day.year, day.month, day.day))
+            except Exception as err:
+                fail(f"{run_label}: could not read {output_file.name}: {err}")
+
+    columns = ["sza", *TUV_RATE_COLUMNS]
+    if daily:
+        tuv_df: pd.DataFrame = pd.concat(daily)
+        # Consecutive days share midnight (24 h of one day = 0 h of the next).
+        tuv_df = tuv_df.loc[~tuv_df.index.duplicated(keep="last")]
+    else:
+        tuv_df = pd.DataFrame(columns=columns)
+    expected_times = pd.date_range(start, end, freq=TUV_STEP)
+    tuv_df = tuv_df.reindex(expected_times).loc[:, columns].astype(float)
+
+    invalid = ~np.isfinite(tuv_df[list(TUV_RATE_COLUMNS)].to_numpy()).all(axis=1)
+    if invalid.any():
+        bad_times = tuv_df.index[invalid]
+        fail(
+            f"TUV photolysis rates missing or non-finite at {invalid.sum()} of "
+            f"{len(tuv_df)} times ({bad_times[0]} to {bad_times[-1]}); "
+            "setting them to zero."
+        )
+        tuv_df = tuv_df.fillna(0.0).replace([np.inf, -np.inf], 0.0)
+
+    return tuv_df
 
 
 def nudge_factor(
@@ -62,6 +269,58 @@ def nudge_factor(
     return factor
 
 
+def standard_utc_offset(timezone: str, date: datetime) -> float:
+    """Return the offset of local standard time from UTC, ignoring DST.
+
+    Args:
+        timezone: IANA time zone name, e.g. ``"Europe/Berlin"``.
+        date: UTC date at which to evaluate the offset (standard offsets have
+            changed historically).
+
+    Returns:
+        Offset [h] such that local standard time = UTC + offset.
+    """
+    utc = date.replace(tzinfo=ZoneInfo("UTC")) if date.tzinfo is None else date
+    local = utc.astimezone(ZoneInfo(timezone))
+    utc_offset = local.utcoffset()
+    dst = local.dst()
+    if utc_offset is None or dst is None:
+        raise ValueError(f"Time zone {timezone!r} has no defined UTC offset.")
+    return (utc_offset - dst) / timedelta(hours=1)
+
+
+def local_standard_utc_offset(lon: float, lat: float, date: datetime) -> float:
+    """Return the local standard-time offset from UTC at a location.
+
+    Looks up the legal time zone at the location (``timezonefinder``) and
+    returns its offset without daylight saving time. Over sea this falls back
+    to the nautical zones ``Etc/GMT+-N``.
+
+    Args:
+        lon: Longitude [deg east].
+        lat: Latitude [deg north].
+        date: UTC date at which to evaluate the offset.
+
+    Returns:
+        Offset [h] such that local standard time = UTC + offset.
+
+    Raises:
+        ValueError: If no time zone is found at the location.
+    """
+    timezone = TimezoneFinder().timezone_at(lng=lon, lat=lat)
+    if timezone is None:
+        raise ValueError(f"No time zone found at lon={lon}, lat={lat}.")
+    offset = standard_utc_offset(timezone, date)
+    logger.info(
+        "Local standard time at lon=%.3f, lat=%.3f (%s): UTC%+g h.",
+        lon,
+        lat,
+        timezone,
+        offset,
+    )
+    return offset
+
+
 class InitialBoundaryConditions:
     """Prepare MicroHH inputs from ERA5 and CAMS EAC4 data.
 
@@ -75,6 +334,8 @@ class InitialBoundaryConditions:
         domain: :class:`spatial.Domain` of the :class:`init.Case`
         vgrid: vertical Grid from LS2D
         float_type: Precision type from numpy: np.float64 or np.float32
+        n_av: Number of grid points (+/-) over which ERA5 (Google ARCO) and
+            CAMS are horizontally averaged.
     """
 
     def __init__(
@@ -83,6 +344,7 @@ class InitialBoundaryConditions:
         domain: spatial.Domain,
         vgrid: ls2d.grid._Grid,
         float_type: FloatType = np.float32,
+        n_av: int = 0,
     ) -> None:
         """Initialize input generation for a case, domain, and vertical grid."""
         self.case = case
@@ -92,6 +354,7 @@ class InitialBoundaryConditions:
         self.vgrid = vgrid
         self._start_date: Optional[datetime] = None
         self._end_date: Optional[datetime] = None
+        self._utc_offset: Optional[float] = None
         self._chemical_species: list[str] = [
             "co",
             "no",
@@ -110,13 +373,15 @@ class InitialBoundaryConditions:
         ]
         self._float_type = float_type
         self.tau_nudge = 10800  # seconds
+        self.n_av = n_av
 
-        self._era5: Optional[ls2d.Read_era5] = None
+        self._era5: Optional[Era5Source] = None
         self._era5_les_input: Optional[xr.Dataset] = None
         self._era5_les_input_mean: Optional[xr.Dataset] = None
-        self._cams_eac4: Optional[ls2d.Read_cams] = None
+        self._cams_eac4: Optional[CamsSource] = None
         self._cams_eac4_les_input: Optional[xr.Dataset] = None
         self._species_cams: Optional[dict[str, np.ndarray]] = None
+        self._dedicated_co2_tracers: Optional[list[str]] = None
 
         self._lcc_path: Union[Path, str]
         self._tuv_path: Union[Path, str]
@@ -152,21 +417,15 @@ class InitialBoundaryConditions:
         self.co = 2.49477023097387e-08
         self.no2 = 1.95490375341816e-12
 
-        self.lumping_species = {
-            "c3h6": [
-                "par",
-                "c2h4",
-                "ole",
-                "c5h8",
-                "ch3oh",
-                "c2h5oh",
-                "c3h8",
-                "c3h6",
-                "c10h16",
-            ],
-            "rooh": ["rooh", "ch3ooh"],
-            "ro2": ["ch3o2", "c2o3", "aco2"],
+        # CAMS EAC4 species summed into one MicroHH species, with their weights.
+        # MicroHH treats c3h6 as propene, so the VOCs count with their OH
+        # reactivity relative to propene, like the VOC emissions.
+        self.lumping_species: dict[str, dict[str, float]] = {
+            "c3h6": propene_equivalent_weights(K_OH_CAMS_EAC4),
+            "rooh": {"rooh": 1.0, "ch3ooh": 1.0},
+            "ro2": {"ch3o2": 1.0, "c2o3": 1.0, "aco2": 1.0},
         }
+        self._dedicated_co2_tracers = None
         return None
 
     @property
@@ -251,7 +510,7 @@ class InitialBoundaryConditions:
 
     @property
     def start_date(self) -> datetime:
-        """Return the start date for the generated input data."""
+        """Return the start date in UTC (model second zero)."""
         if self._start_date is None:
             raise RuntimeError("Start date has not been set yet.")
         return self._start_date
@@ -261,13 +520,13 @@ class InitialBoundaryConditions:
         """Set the input-data start date.
 
         Args:
-            value: Start date of the input data.
+            value: Start date in UTC (model second zero).
         """
         self._start_date = value
 
     @property
     def end_date(self) -> datetime:
-        """Return the end date for the generated input data."""
+        """Return the end date in UTC."""
         if self._end_date is None:
             raise RuntimeError("End date has not been set yet.")
         return self._end_date
@@ -277,9 +536,48 @@ class InitialBoundaryConditions:
         """Set the input-data end date.
 
         Args:
-            value: Enddate for the input data
+            value: End date in UTC.
         """
         self._end_date = value
+
+    @property
+    def utc_offset(self) -> float:
+        """Return the local standard-time offset from UTC [h].
+
+        Local standard time = UTC + ``utc_offset``, without daylight saving
+        time. If not set explicitly, it is determined from the time zone at
+        the domain centre on ``start_date``.
+        """
+        if self._utc_offset is None:
+            self._utc_offset = local_standard_utc_offset(
+                self.central_lon, self.central_lat, self.start_date
+            )
+        return self._utc_offset
+
+    @utc_offset.setter
+    def utc_offset(self, value: Optional[float]) -> None:
+        """Set the local standard-time offset from UTC.
+
+        Args:
+            value: Offset [h] such that local standard time = UTC + offset.
+                ``None`` determines it from the domain centre.
+        """
+        self._utc_offset = value
+
+    def to_local_standard_time(self, time_utc: datetime) -> datetime:
+        """Convert a UTC time to local standard time (no daylight saving time).
+
+        Use this for inputs whose temporal profiles are defined in local
+        time, e.g. the CORSO hourly and weekly emission profiles. MicroHH,
+        ERA5, CAMS EAC4 and TUV all work in UTC.
+
+        Args:
+            time_utc: Time in UTC.
+
+        Returns:
+            The same instant in local standard time.
+        """
+        return time_utc + timedelta(hours=self.utc_offset)
 
     @property
     def float_type(self) -> FloatType:
@@ -287,39 +585,49 @@ class InitialBoundaryConditions:
         return self._float_type
 
     @property
-    def era5(self) -> ls2d.Read_era5:
-        """Return the configured ERA5 input reader, if available."""
+    def era5(self) -> Era5Source:
+        """Return the configured ERA5 input, if available."""
         if self._era5 is None:
             raise RuntimeError("ERA5 input has not been set yet.")
         return self._era5
 
     @era5.setter
-    def era5(self, value: ls2d.Read_era5) -> None:
-        """Set the ERA5 input reader and calculates the LES input.
+    def era5(self, value: Era5Source) -> None:
+        """Set the ERA5 input and calculate the LES input.
 
         Args:
-            value: era5 data from ls2d.Read_era
+            value: ``ls2d.Read_era5`` (CDS/MARS, after ``calculate_forcings()``),
+                the 3D dataset from ``ls2d.read_era5_arco()`` (Google), or a
+                column dataset already on the LES grid.
         """
         self.era5_les_input = self._get_les_input(value)
         self._era5 = value
 
     @property
-    def cams_eac4(self) -> ls2d.Read_cams:
-        """Return the configured CAMS EAC4 input reader, if available."""
+    def cams_eac4(self) -> CamsSource:
+        """Return the configured CAMS EAC4 input, if available."""
         if self._cams_eac4 is None:
             raise RuntimeError("CAMS EAC4 input has not been set yet.")
         return self._cams_eac4
 
     @cams_eac4.setter
-    def cams_eac4(self, value: ls2d.Read_cams) -> None:
-        """Set the CAMS EAC4 input reader.
+    def cams_eac4(self, value: CamsSource) -> None:
+        """Set the CAMS EAC4 input and calculate the LES input.
 
         Args:
-            value: cams data form ls2d.Read_cams
+            value: ``ls2d.Read_cams`` or a column dataset already on the LES grid.
         """
-        if "go3" in value.ds_ml.variables:
-            value.ds_ml = value.ds_ml.rename({"go3": "o3"})
-        self.cams_eac4_les_input = self._get_les_input(value)
+        les_input = self._get_les_input(value)
+        # The new ADS names ozone `go3`; downstream code expects `o3`.
+        if "go3" in les_input.variables and "o3" not in les_input.variables:
+            les_input = les_input.rename(
+                {
+                    name: name.replace("go3", "o3")
+                    for name in ("go3", "go3_lay")
+                    if name in les_input
+                }
+            )
+        self.cams_eac4_les_input = les_input
         self._cams_eac4 = value
 
     @property
@@ -376,32 +684,47 @@ class InitialBoundaryConditions:
         """
         self._cams_eac4_les_input = value
 
-    def calc_photolysis_rates(self) -> pd.DataFrame:
-        """Calculate photolysis rates using TUV wrapper."""
-        name = "microh"  # Must be exactly 6 characters!
+    @property
+    def dedicated_co2_tracers(self) -> Optional[list[str]]:
+        """Return the list of dedicated CO2 tracers."""
+        return self._dedicated_co2_tracers
 
-        # Default input file. Only start/end date and lat/lon location are updated.
-        input_file = microhhpy.utils.get_data_file("microhh_tuv.base")
+    @dedicated_co2_tracers.setter
+    def dedicated_co2_tracers(self, value: Optional[list[str]]) -> None:
+        """Set the list of dedicated CO2 tracers.
 
-        tuv_df = microhhpy.chem.calc_tuv_photolysis(
-            input_file,
+        Args:
+            value: The list of dedicated CO2 tracers.
+        """
+        self._dedicated_co2_tracers = value
+
+    def calc_photolysis_rates(
+        self,
+        suppress_stdout: bool = True,
+        raise_on_error: bool = True,
+    ) -> pd.DataFrame:
+        """Calculate photolysis rates with TUV at the domain centre.
+
+        Args:
+            suppress_stdout: Hide the TUV console output. It is still captured
+                and included in error messages.
+            raise_on_error: Raise :class:`TuvError` if TUV fails or returns
+                missing/non-finite rates. If False, log a warning and set the
+                affected rates to zero.
+
+        Returns:
+            Photolysis rates [s-1] and solar zenith angle [deg] at 15 min
+            intervals from ``start_date`` to ``end_date``.
+        """
+        tuv_df = calc_tuv_photolysis(
             self.tuv_path,
-            name,
             self.start_date,
             self.end_date,
             self.central_lon,
             self.central_lat,
-            suppress_stdout=True,
-        )
-
-        for name, value in tuv_df.items():
-            value = np.asarray(value, dtype=self.float_type)
-            if np.any(~np.isfinite(value)):
-                logging.warning(
-                    "Chemistry timedep %s contains NaNs/Infs; replacing with zero.",
-                    name,
-                )
-            tuv_df[name] = np.nan_to_num(value, nan=0.0, posinf=0.0, neginf=0.0)
+            suppress_stdout=suppress_stdout,
+            raise_on_error=raise_on_error,
+        ).astype(self.float_type)
 
         self._df_tuv = tuv_df
         return tuv_df
@@ -496,6 +819,10 @@ class InitialBoundaryConditions:
                 name = "co2_bg"
                 timedep_ls["co2_t_nudge"] = np.zeros_like(conc)
                 timedep_ls["co2_t_inflow"] = np.zeros_like(conc)
+                if self.dedicated_co2_tracers is not None:
+                    for tracer in self.dedicated_co2_tracers:
+                        timedep_ls[f"{tracer}_nudge"] = np.zeros_like(conc)
+                        timedep_ls[f"{tracer}_inflow"] = np.zeros_like(conc)
             timedep_ls[f"{name}_nudge"] = conc
             timedep_ls[f"{name}_inflow"] = conc
 
@@ -568,13 +895,70 @@ class InitialBoundaryConditions:
         }
         return soil
 
-    def _get_les_input(self, ds: Union[ls2d.Read_era5, ls2d.Read_cams]) -> xr.Dataset:
-        """Interpolate input data to the LES grid.
+    def _get_les_input(self, source: Union[Era5Source, CamsSource]) -> xr.Dataset:
+        """Interpolate ERA5 or CAMS input data to the LES grid.
 
         Args:
-            ds: dataset from eather cams eac4 or era4
+            source: ``ls2d.Read_era5``, ``ls2d.Read_cams``, a 3D dataset from
+                ``ls2d.read_era5_arco()``, or a column dataset on the LES grid.
+
+        Raises:
+            TypeError: If the input type or dataset layout is not recognised.
+            ValueError: If the input is inconsistent with the LES grid.
         """
-        return ds.get_les_input(self.vgrid.z)
+        z = self.vgrid.z
+
+        if isinstance(source, ls2d.Read_era5):
+            if not hasattr(source, "z_mean"):
+                raise ValueError(
+                    "ERA5 forcings have not been calculated; call "
+                    "`era5.calculate_forcings()` before passing it."
+                )
+            return source.get_les_input(z)
+
+        if isinstance(source, ls2d.Read_cams):
+            # `Read_cams.get_les_input()` overwrites `ds_ml` with the averaging
+            # sub-domain, so a second call on the same reader would see a
+            # single column. Work on a shallow copy to keep the reader reusable.
+            return copy.copy(source).get_les_input(z, n_av=self.n_av)
+
+        if not isinstance(source, xr.Dataset):
+            raise TypeError(f"Unsupported input type: {type(source)}")
+
+        if {"latitude", "longitude"} <= set(source.dims):
+            # Generic 3D dataset, e.g. from `ls2d.read_era5_arco()`.
+            return ls2d.create_column_input(source, z, n_av=self.n_av)
+
+        if "z" in source.dims:
+            # Already on the LES grid; make sure it is the same grid.
+            if source.sizes["z"] != z.size or not np.allclose(source["z"], z):
+                raise ValueError(
+                    "Column input is on a different vertical grid than `vgrid`."
+                )
+            return source
+
+        raise TypeError(
+            "Dataset is neither a 3D lat/lon dataset nor column input on the "
+            f"LES grid (dims: {dict(source.sizes)})."
+        )
+
+    def _get_era5_sst(self) -> tuple[np.ma.MaskedArray, np.ndarray, np.ndarray]:
+        """Return the first ERA5 SST field (land masked) with its lon/lat."""
+        era5 = self.era5
+        if isinstance(era5, ls2d.Read_era5):
+            assert era5.sst is not None
+            sst = np.ma.masked_invalid(np.ma.asarray(era5.sst[0]))
+            return sst, np.asarray(era5.lons), np.asarray(era5.lats)
+
+        if {"latitude", "longitude"} <= set(era5.dims) and "sst" in era5:
+            # ARCO SSTs are NaN over land; the SST helper expects a land mask.
+            sst = np.ma.masked_invalid(era5["sst"].isel(time=0).values)
+            return sst, era5["longitude"].values, era5["latitude"].values
+
+        raise ValueError(
+            "Spatial ERA5 SSTs are not available from column input; pass the "
+            "Read_era5 reader or the `ls2d.read_era5_arco()` dataset instead."
+        )
 
     def _check_era5_les_input_mean(self) -> None:
         if self._era5_les_input_mean is None:
@@ -606,17 +990,18 @@ class InitialBoundaryConditions:
             elif specie not in self.lumping_species:
                 species_cams[specie] = (
                     self.cams_eac4_les_input[specie].values
-                    * microhhpy.constants.xm_cams["air"]
-                    / microhhpy.constants.xm_cams[specie]
+                    * xm_cams["air"]
+                    / xm_cams[specie]
                 )
 
         for output_specie, sub_species in self.lumping_species.items():
             species_cams[output_specie] = np.zeros_like(self.cams_eac4_les_input["no2"])
-            for sub_specie in sub_species:
+            for sub_specie, weight in sub_species.items():
                 species_cams[output_specie] += (
-                    self.cams_eac4_les_input[sub_specie].values
-                    * microhhpy.constants.xm_cams["air"]
-                    / microhhpy.constants.xm_cams[sub_specie]
+                    weight
+                    * self.cams_eac4_les_input[sub_specie].values
+                    * xm_cams["air"]
+                    / xm_cams[sub_specie]
                 )
 
         self._species_cams = species_cams
@@ -685,13 +1070,12 @@ class InitialBoundaryConditions:
             field = np.full(soil_shape, values, dtype=self.float_type)
             field.tofile(f"{self._working_dir}/{name}.0000000")
 
-        assert self.era5.sst is not None
-
         # Create SSTs from ERA5.
+        sst_in, sst_lons, sst_lats = self._get_era5_sst()
         sst_les = microhhpy.real.create_sst_from_regular_latlon(
-            self.era5.sst[0],
-            self.era5.lons,
-            self.era5.lats,
+            sst_in,
+            sst_lons,
+            sst_lats,
             self.domain.lon,
             self.domain.lat,
         ).astype(self.float_type)
@@ -742,9 +1126,11 @@ def init_icbc(
     tuv_path: Union[Path, str],
     microhh_src_path: Union[Path, str],
     gpt_path: Union[Path, str],
-    era5: Optional[ls2d.Read_era5] = None,
-    cams_eac4: Optional[ls2d.Read_cams] = None,
+    utc_offset: Optional[float] = None,
+    era5: Optional[Era5Source] = None,
+    cams_eac4: Optional[CamsSource] = None,
     float_type: FloatType = np.float32,
+    n_av: int = 0,
 ) -> InitialBoundaryConditions:
     """Initialize the initial and boundary condition generator.
 
@@ -752,16 +1138,23 @@ def init_icbc(
         case: :class:`init.Case` to simulate.
         domain: :class:`spatial.Domain` of the case.
         vgrid: Vertical grid from LS2D.
-        start_date: Start date of the simulation.
-        end_date: End date of the simulation.
+        start_date: Start of the simulation in UTC (model second zero; must
+            match ``[time] datetime_utc``).
+        end_date: End of the simulation in UTC.
+        utc_offset: Offset [h] of local standard time (no daylight saving
+            time) from UTC, used for emission profiles defined in local time.
+            ``None`` determines it from the time zone at the domain centre.
         lcc_path: Path to the land-cover classification data.
-        tuv_path: Path to the TUV photolysis lookup data.
+        tuv_path: TUV root directory containing the compiled ``tuv`` binary,
+            e.g. ``.../TUV/V5.4``.
         microhh_src_path: Path to the MicroHH source directory.
         gpt_path: Path to the RRTMGP coefficient data.
-        era5: Optional preloaded ERA5 data.
-        cams_eac4: Optional preloaded CAMS EAC4 data.
+        era5: Optional ERA5 input: ``ls2d.Read_era5`` (CDS/MARS), the 3D
+            dataset from ``ls2d.read_era5_arco()`` (Google), or column input.
+        cams_eac4: Optional CAMS EAC4 input: ``ls2d.Read_cams`` or column input.
         float_type: NumPy precision type, either :class:`numpy.float32` or
             :class:`numpy.float64`.
+        n_av: Number of grid points (+/-) for horizontal averaging.
 
     Returns:
         Configured initial and boundary condition generator.
@@ -771,9 +1164,11 @@ def init_icbc(
         domain=domain,
         vgrid=vgrid,
         float_type=float_type,
+        n_av=n_av,
     )
     icbc.start_date = start_date
     icbc.end_date = end_date
+    icbc.utc_offset = utc_offset
 
     icbc.lcc_path = lcc_path
     icbc.tuv_path = tuv_path
