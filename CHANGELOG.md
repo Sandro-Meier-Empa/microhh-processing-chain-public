@@ -1,5 +1,23 @@
 # Changelog
 
+## 2026-12-21
+
+### Added
+
+- `io.read_cross_section()` and `io.read_3d_field()` read one output time
+  straight from the raw binary files of a case, without converting the run to
+  NetCDF first: `io.read_cross_section(case, "u", 3600, mode="xy")` and
+  `io.read_3d_field(case, "th", 900)`.
+  - Both return an `xarray.DataArray` in the precision of the run, with the
+    dimensions and coordinates of the converted NetCDF file selected at that
+    time, and a scalar `time` coordinate in seconds.
+  - A cross-section holds all slices found on disk from the lowest index up; a
+    surface field such as `ch4_path` has the dimensions `(y, x)`.
+  - A missing time raises `FileNotFoundError`, a file with fewer values than
+    the grid of the case an `EOFError`.
+  - The dimension names come from the new `binary_output.cross_dim_names()` and
+    `binary_output.field_dim_names()`, which the converters use as well.
+
 ## 2026-12-17
 
 ### Added

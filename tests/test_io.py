@@ -1,0 +1,188 @@
+"""Tests for the input and output helpers."""
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+import xarray as xr
+
+import microhh_processing_chain.initialisation as init
+from microhh_processing_chain import binary_output, io
+from microhh_processing_chain.namelist import Namelist
+
+ITOT, JTOT, KTOT = 4, 3, 2
+GRID = {
+    "x": np.arange(ITOT) * 10.0 + 5.0,
+    "xh": np.arange(ITOT) * 10.0,
+    "y": np.arange(JTOT) * 20.0 + 10.0,
+    "yh": np.arange(JTOT) * 20.0,
+    "z": np.array([25.0, 75.0]),
+    "zh": np.array([0.0, 50.0]),
+}
+
+
+def _make_case(directory: Path, iotimeprec: int = 0) -> init.Case:
+    """Create a case with a namelist and a single-precision grid file."""
+    (directory / "test.ini").write_text(
+        "\n".join(
+            [
+                "[grid]",
+                f"itot={ITOT}",
+                f"jtot={JTOT}",
+                f"ktot={KTOT}",
+                "swspatialorder=2",
+                "[time]",
+                "starttime=0",
+                "endtime=60",
+                f"iotimeprec={iotimeprec}",
+                "[dump]",
+                "sampletime=60",
+                "dumplist=u,w,th",
+                "[cross]",
+                "sampletime=60",
+                "crosslist=u,th,ch4_path",
+                "xy=10,60",
+                "xz=10",
+                "yz=10",
+                "",
+            ]
+        )
+    )
+    data = np.concatenate([GRID[k] for k in ("x", "xh", "y", "yh", "z", "zh")])
+    data.astype(np.float32).tofile(directory / "grid.0000000")
+
+    case = init.Case("test", "")
+    case.directory = directory
+    case.config = Namelist(directory / "test.ini")
+    return case
+
+
+def _write_raw(directory: Path, name: str, size: int, seed: int) -> np.ndarray:
+    """Write a raw single-precision file with random values and return them."""
+    values = np.random.default_rng(seed).random(size, dtype=np.float32)
+    values.tofile(directory / name)
+    return values
+
+
+def test_read_cross_section_xy_levels(tmp_path: Path) -> None:
+    case = _make_case(tmp_path)
+    raw = {
+        (index, time): _write_raw(
+            tmp_path, f"u.xy.100.{index:05d}.{time:07d}", JTOT * ITOT, 10 * index + time
+        )
+        for index in (0, 1)
+        for time in (0, 60)
+    }
+
+    data = io.read_cross_section(case, "u", 60)
+
+    assert data.name == "u"
+    assert data.dims == ("z", "y", "xh")
+    assert data.dtype == np.float32
+    assert float(data["time"]) == 60.0
+    np.testing.assert_array_equal(data["z"], GRID["z"])
+    np.testing.assert_array_equal(data["y"], GRID["y"])
+    np.testing.assert_array_equal(data["xh"], GRID["xh"])
+    assert data["z"].attrs["units"] == "m"
+    for k, index in enumerate((0, 1)):
+        np.testing.assert_array_equal(data[k], raw[index, 60].reshape(JTOT, ITOT))
+
+
+@pytest.mark.parametrize(
+    ("variable", "mode", "halflevel", "indices", "size", "dims"),
+    [
+        ("th", "xy", "000", (1,), JTOT * ITOT, ("z", "y", "x")),
+        ("th", "xz", "000", (0, 2), KTOT * ITOT, ("z", "y", "x")),
+        ("u", "yz", "100", (1, 3), KTOT * JTOT, ("z", "y", "xh")),
+        ("w", "xz", "001", (1,), KTOT * ITOT, ("zh", "y", "x")),
+        ("ch4_path", "xy", "000", (None,), JTOT * ITOT, ("y", "x")),
+    ],
+)
+def test_read_cross_section_matches_converted_file(
+    tmp_path: Path,
+    variable: str,
+    mode: str,
+    halflevel: str,
+    indices: tuple,
+    size: int,
+    dims: tuple[str, ...],
+) -> None:
+    case = _make_case(tmp_path)
+    for time in (0, 60):
+        for index in indices:
+            tag = halflevel if index is None else f"{halflevel}.{index:05d}"
+            _write_raw(tmp_path, f"{variable}.{mode}.{tag}.{time:07d}", size, time)
+
+    data = io.read_cross_section(case, variable, 60, mode=mode)
+    binary_output.convert_cross_sections(
+        tmp_path, "test.ini", variables=variable, modes=[mode], precision=None
+    )
+
+    assert data.dims == dims
+    with xr.open_dataset(tmp_path / f"{variable}.{mode}.nc", decode_times=False) as ds:
+        xr.testing.assert_equal(data, ds[variable].sel(time=60))
+
+
+def test_read_cross_section_uses_iotimeprec(tmp_path: Path) -> None:
+    case = _make_case(tmp_path, iotimeprec=-1)
+    raw = _write_raw(tmp_path, "ch4_path.xy.000.0000005", JTOT * ITOT, 0)
+
+    data = io.read_cross_section(case, "ch4_path", 0.5)
+
+    assert float(data["time"]) == 0.5
+    np.testing.assert_array_equal(data, raw.reshape(JTOT, ITOT))
+
+
+def test_read_cross_section_errors(tmp_path: Path) -> None:
+    case = _make_case(tmp_path)
+    _write_raw(tmp_path, "u.xy.100.00000.0000000", JTOT * ITOT, 0)
+    _write_raw(tmp_path, "th.xy.000.00000.0000000", JTOT * ITOT - 1, 0)
+
+    with pytest.raises(FileNotFoundError, match=r"u\.xy\.\*\.0000060"):
+        io.read_cross_section(case, "u", 60)
+    with pytest.raises(FileNotFoundError):
+        io.read_cross_section(case, "u", 0, mode="xz")
+    with pytest.raises(ValueError, match="mode"):
+        io.read_cross_section(case, "u", 0, mode="zz")
+    with pytest.raises(EOFError):
+        io.read_cross_section(case, "th", 0)
+
+
+@pytest.mark.parametrize(
+    ("variable", "dims"),
+    [
+        ("u", ("z", "y", "xh")),
+        ("w", ("zh", "y", "x")),
+        ("th", ("z", "y", "x")),
+    ],
+)
+def test_read_3d_field_matches_converted_file(
+    tmp_path: Path, variable: str, dims: tuple[str, ...]
+) -> None:
+    case = _make_case(tmp_path)
+    raw = {
+        time: _write_raw(tmp_path, f"{variable}.{time:07d}", KTOT * JTOT * ITOT, time)
+        for time in (0, 60)
+    }
+
+    data = io.read_3d_field(case, variable, 60)
+    binary_output.convert_3d_fields(
+        tmp_path, "test.ini", variables=variable, precision=None
+    )
+
+    assert data.name == variable
+    assert data.dims == dims
+    assert data.dtype == np.float32
+    np.testing.assert_array_equal(data, raw[60].reshape(KTOT, JTOT, ITOT))
+    with xr.open_dataset(tmp_path / f"{variable}.nc", decode_times=False) as ds:
+        xr.testing.assert_equal(data, ds[variable].sel(time=60))
+
+
+def test_read_3d_field_errors(tmp_path: Path) -> None:
+    case = _make_case(tmp_path)
+    _write_raw(tmp_path, "th.0000000", KTOT * JTOT * ITOT - 1, 0)
+
+    with pytest.raises(FileNotFoundError):
+        io.read_3d_field(case, "th", 60)
+    with pytest.raises(EOFError):
+        io.read_3d_field(case, "th", 0)

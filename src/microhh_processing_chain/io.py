@@ -10,6 +10,8 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
+from microhh_processing_chain import binary_output
+
 if TYPE_CHECKING:
     from microhh_processing_chain.initialisation import Case
 
@@ -52,6 +54,159 @@ def open_microhh_nc(
         )
 
     return data
+
+
+def _open_grid(case: "Case") -> binary_output.Grid:
+    """Open ``grid.0000000`` of a case with the grid settings of its namelist."""
+    grid = case.config["grid"]
+    return binary_output.Grid(
+        int(grid["itot"]),
+        int(grid["jtot"]),
+        int(grid["ktot"]),
+        order=int(grid.get("swspatialorder", 2)),
+        filename=case.directory / "grid.0000000",
+    )
+
+
+def _output_time(case: "Case", time: float) -> tuple[int, float]:
+    """Return the time in file names and the time [s] it stands for."""
+    iotimeprec = case.config.get("time", "iotimeprec", 0) or 0
+    otime = round(time / 10**iotimeprec)
+    return otime, float(otime * 10.0**iotimeprec)
+
+
+def _raw_data_array(
+    values: np.ndarray,
+    dims: tuple[str, ...],
+    grid: binary_output.Grid,
+    variable: str,
+    time: float,
+    indices: Optional[dict[str, list[int]]] = None,
+) -> xr.DataArray:
+    """Attach the grid coordinates [m] and the time [s] to raw values.
+
+    Args:
+        values: Values with one axis per name in ``dims``.
+        dims: Dimension names, e.g. ``("z", "y", "xh")``.
+        grid: Grid of the run.
+        variable: Name of the array.
+        time: Output time [s].
+        indices: Grid indices of a dimension that does not start at index 0
+            and run without gaps, as the sliced dimension of a cross-section.
+    """
+    coords: dict[str, Any] = {}
+    for name, size in zip(dims, values.shape):
+        index = (indices or {}).get(name, slice(size))
+        coords[name] = (name, grid.dim[name][index], {"units": "m"})
+    coords["time"] = ((), time, {"units": "seconds since start"})
+    return xr.DataArray(values, coords=coords, dims=dims, name=variable)
+
+
+def read_cross_section(
+    case: "Case", variable: str, time: float, mode: str = "xy"
+) -> xr.DataArray:
+    """Read the raw cross-sections of a variable at one output time.
+
+    The files ``<variable>.<mode>.<halflevel>.<index>.<time>`` are read
+    directly, without converting the run to NetCDF. The result has the
+    dimensions and coordinates of ``<variable>.<mode>.nc`` written by
+    :func:`~microhh_processing_chain.binary_output.convert_cross_sections`,
+    selected at ``time``, and keeps the precision of the run.
+
+    Args:
+        case: :class:`Case` with the output directory and namelist.
+        variable: Variable name, e.g. ``"u"`` or ``"ch4_path"``.
+        time: Output time [s].
+        mode: Cross-section mode: ``"xy"``, ``"xz"`` or ``"yz"``.
+
+    Returns:
+        The cross-sections with dimensions ``(z, y, x)``, where the sliced
+        dimension (``z`` for xy, ``y`` for xz, ``x`` for yz) holds all slices
+        found on disk from the lowest index up. A surface field such as a
+        vertical integral has dimensions ``(y, x)``. Staggered dimensions are
+        named ``xh``, ``yh`` and ``zh``.
+
+    Raises:
+        ValueError: If ``mode`` is invalid.
+        FileNotFoundError: If there is no cross-section at ``time``.
+        EOFError: If a file holds fewer values than the grid of the case.
+    """
+    if mode not in binary_output.CROSS_MODES:
+        raise ValueError('"mode" should be in {"xy", "xz", "yz"}')
+
+    grid = _open_grid(case)
+    otime, seconds = _output_time(case, time)
+
+    # File names end in <halflevel>.<index>.<time>; a surface field has no index.
+    prefix = f"{variable}.{mode}."
+    pattern = f"{prefix}*.{otime:07d}"
+    tags = [
+        path.name[len(prefix) :].split(".") for path in case.directory.glob(pattern)
+    ]
+    tags = sorted(tag for tag in tags if len(tag) in (2, 3))
+    if len(tags) == 0:
+        raise FileNotFoundError(f"Cannot find {pattern} in {case.directory}")
+
+    halflevel = tags[0][0]
+    at_surface = len(tags[0]) == 2
+    dims = binary_output.cross_dim_names(halflevel, at_surface)
+    config = case.config["grid"]
+    sizes = {
+        "z": int(config["ktot"]),
+        "y": int(config["jtot"]),
+        "x": int(config["itot"]),
+    }
+    sliced = binary_output.CROSS_SLICED_DIM[mode]
+    shape = [sizes[name[0]] for name in dims if at_surface or name[0] != sliced]
+
+    slices = []
+    for tag in tags:
+        reader = binary_output.BinaryReader(
+            grid, case.directory / (prefix + ".".join(tag))
+        )
+        slices.append(reader.read(int(np.prod(shape))).reshape(shape))
+    if at_surface:
+        return _raw_data_array(slices[0], dims, grid, variable, seconds)
+
+    axis = [name[0] for name in dims].index(sliced)
+    indices = {dims[axis]: [int(tag[1]) for tag in tags]}
+    values = np.stack(slices, axis=axis)
+    return _raw_data_array(values, dims, grid, variable, seconds, indices)
+
+
+def read_3d_field(case: "Case", variable: str, time: float) -> xr.DataArray:
+    """Read the raw 3D field of a variable at one output time.
+
+    The file ``<variable>.<time>`` is read directly, without converting the
+    run to NetCDF. The result has the dimensions and coordinates of
+    ``<variable>.nc`` written by
+    :func:`~microhh_processing_chain.binary_output.convert_3d_fields`,
+    selected at ``time``, and keeps the precision of the run.
+
+    Args:
+        case: :class:`Case` with the output directory and namelist.
+        variable: Variable name, e.g. ``"u"`` or ``"ch4"``.
+        time: Output time [s].
+
+    Returns:
+        The field with dimensions ``(z, y, x)``. Staggered dimensions are named
+        ``xh`` (``u``), ``yh`` (``v``) and ``zh`` (``w``).
+
+    Raises:
+        FileNotFoundError: If there is no field at ``time``.
+        EOFError: If the file holds fewer values than the grid of the case.
+    """
+    grid = _open_grid(case)
+    otime, seconds = _output_time(case, time)
+    config = case.config["grid"]
+    shape = (int(config["ktot"]), int(config["jtot"]), int(config["itot"]))
+
+    reader = binary_output.BinaryReader(
+        grid, case.directory / f"{variable}.{otime:07d}"
+    )
+    values = reader.read(int(np.prod(shape))).reshape(shape)
+    dims = binary_output.field_dim_names(variable)
+    return _raw_data_array(values, dims, grid, variable, seconds)
 
 
 def open_initial_cond(case: "Case") -> xr.DataTree:
@@ -323,6 +478,8 @@ __all__ = [
     "open_statistics",
     "open_statistics_profiles",
     "parse_gpu_memory",
+    "read_3d_field",
+    "read_cross_section",
     "save_case_input",
     "statistics_file_paths",
 ]

@@ -49,10 +49,41 @@ logger = logging.getLogger(__name__)
 
 CROSS_MODES = ("xy", "xz", "yz")
 
+# Dimension along which the cross-sections of a mode are sliced.
+CROSS_SLICED_DIM = {"xy": "z", "xz": "y", "yz": "x"}
+
 # 3D field variables located on the vertical half levels.
 HALF_LEVEL_VARIABLES = ("w", "lflx", "sflx")
 
 _ConfigT = TypeVar("_ConfigT")
+
+
+def cross_dim_names(halflevel: str, at_surface: bool = False) -> tuple[str, ...]:
+    """Return the dimension names of a cross-section, staggering included.
+
+    Args:
+        halflevel: Three-character half-level code from the file name. A
+            ``"1"`` puts the variable on the half levels in x, y and z, e.g.
+            ``"100"`` for ``u``.
+        at_surface: The variable is a surface field without a vertical
+            dimension.
+
+    Returns:
+        The names in the order ``(z, y, x)``, or ``(y, x)`` for a surface
+        field.
+    """
+    x = "xh" if halflevel[0] == "1" else "x"
+    y = "yh" if halflevel[1] == "1" else "y"
+    z = "zh" if halflevel[2] == "1" else "z"
+    return (y, x) if at_surface else (z, y, x)
+
+
+def field_dim_names(variable: str) -> tuple[str, str, str]:
+    """Return the dimension names ``(z, y, x)`` of a 3D field, staggering included."""
+    x = "xh" if variable == "u" else "x"
+    y = "yh" if variable == "v" else "y"
+    z = "zh" if variable in HALF_LEVEL_VARIABLES else "z"
+    return z, y, x
 
 
 class Grid:
@@ -335,33 +366,17 @@ def _convert_cross_section(variable: str, mode: str, cfg: _CrossConfig) -> None:
                 raise FileNotFoundError(f"Cannot find any cross-section {pattern}")
             halflevel = files[0].name.split(".")[-3]
 
-    dim: dict[str, Union[range, list[int]]] = {
-        "time": [],
-        "z": range(cfg.ktot),
-        "y": range(cfg.jtot),
-        "x": range(cfg.itot),
-    }
-
     # The sliced dimension is left empty and filled with the selected indices.
-    if at_surface:
-        dim.pop("z")
-        n = cfg.itot * cfg.jtot
-    elif mode == "xy":
-        dim["z"] = []
-        n = cfg.itot * cfg.jtot
-    elif mode == "xz":
-        dim["y"] = []
-        n = cfg.itot * cfg.ktot
-    else:
-        dim["x"] = []
-        n = cfg.ktot * cfg.jtot
-
-    if halflevel[0] == "1":
-        dim["xh"] = dim.pop("x")
-    if halflevel[1] == "1":
-        dim["yh"] = dim.pop("y")
-    if halflevel[2] == "1" and "z" in dim:
-        dim["zh"] = dim.pop("z")
+    sliced = None if at_surface else CROSS_SLICED_DIM[mode]
+    sizes = {"z": cfg.ktot, "y": cfg.jtot, "x": cfg.itot}
+    dim: dict[str, Union[range, list[int]]] = {"time": []}
+    n = 1
+    for name in cross_dim_names(halflevel, at_surface):
+        if name[0] == sliced:
+            dim[name] = []
+        else:
+            dim[name] = range(sizes[name[0]])
+            n *= sizes[name[0]]
 
     ncfile = _NcFileWriter(
         cfg.grid, filename, variable, dim, cfg.precision, cfg.compression
@@ -578,18 +593,13 @@ def _convert_field(variable: str, cfg: _FieldConfig) -> None:
             logger.info("%s already exists. Skipping...", filename)
             return
 
+    z, y, x = field_dim_names(variable)
     dim: dict[str, Union[range, list[int]]] = {
         "time": [],
-        "z": range(cfg.kmax),
-        "y": range(cfg.jtot),
-        "x": range(cfg.itot),
+        z: range(cfg.kmax),
+        y: range(cfg.jtot),
+        x: range(cfg.itot),
     }
-    if variable == "u":
-        dim["xh"] = dim.pop("x")
-    if variable == "v":
-        dim["yh"] = dim.pop("y")
-    if variable in HALF_LEVEL_VARIABLES:
-        dim["zh"] = dim.pop("z")
 
     ncfile = _NcFileWriter(
         cfg.grid,
