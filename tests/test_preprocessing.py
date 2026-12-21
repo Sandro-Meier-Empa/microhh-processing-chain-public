@@ -1,6 +1,8 @@
 """Tests for the pre-processing helpers."""
 
 import logging
+import shutil
+import subprocess
 from pathlib import Path
 from typing import Optional
 
@@ -234,6 +236,76 @@ def test_run_4x_script_with_one_case_runs_in_case_directory(tmp_path: Path) -> N
     assert srun_lines == [
         f"srun --chdir={case.scratch_path} {case.scratch_path}/microhh run test"
     ]
+
+
+# Stands in for srun: records the phase in the case directory and fails with
+# status 3 in the directories listed in FAIL_DIRS.
+_FAKE_SRUN = """srun() {
+    local dir
+    for arg in "$@"; do
+        case "$arg" in --chdir=*) dir="${arg#--chdir=}" ;; esac
+    done
+    local phase="${@: -2:1}"
+    touch "$dir/$phase.started"
+    for fail in $FAIL_DIRS; do
+        [ "$dir" = "$fail" ] && return 3
+    done
+    return 0
+}
+"""
+
+
+def _run_multi_commands(
+    tmp_path: Path, ncases: int, failing: list[int]
+) -> tuple[subprocess.CompletedProcess[str], list[Path]]:
+    """Run the commands of a multi-case run with a fake srun in bash."""
+    directories = []
+    case_list = []
+    for index in range(ncases):
+        case = init.Case("test", "multi")
+        case.directory = tmp_path / f"case{index}"
+        case.directory.mkdir()
+        directories.append(case.directory)
+        case_list.append(case)
+
+    commands = pre._get_multi_run_commands(["init", "run"], case_list)
+    script = tmp_path / "run.sh"
+    script.write_text(_FAKE_SRUN + "\n".join(commands) + "\n")
+    fail_dirs = " ".join(str(directories[index]) for index in failing)
+    result = subprocess.run(
+        [shutil.which("bash") or "bash", str(script)],
+        env={"FAIL_DIRS": fail_dirs, "PATH": "/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return result, directories
+
+
+def test_multi_run_succeeds_when_all_cases_succeed(tmp_path: Path) -> None:
+    result, directories = _run_multi_commands(tmp_path, ncases=4, failing=[])
+
+    assert result.returncode == 0, result.stderr
+    for directory in directories:
+        assert (directory / "init.started").exists()
+        assert (directory / "run.started").exists()
+
+
+@pytest.mark.parametrize("failing", [[0], [2], [1, 3]])
+def test_multi_run_fails_when_one_case_fails(
+    tmp_path: Path, failing: list[int]
+) -> None:
+    # Regression: a bare `wait` returned 0 even when a case had failed, so the
+    # job ended as COMPLETED and an `afterok` dependency (e.g. the NetCDF
+    # conversion) started on incomplete output.
+    result, directories = _run_multi_commands(tmp_path, ncases=4, failing=failing)
+
+    assert result.returncode == 1
+    assert "A case failed in the 'init' phase." in result.stderr
+    for directory in directories:
+        # Every case finishes the failed phase, but no case starts the next.
+        assert (directory / "init.started").exists()
+        assert not (directory / "run.started").exists()
 
 
 _ITOT, _JTOT, _KTOT = 4, 3, 2

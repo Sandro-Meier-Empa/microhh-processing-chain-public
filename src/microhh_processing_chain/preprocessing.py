@@ -1558,6 +1558,7 @@ def _get_multi_run_commands(
     last_phase_idx = len(phases) - 1
     for phase_idx, phase in enumerate(phases):
         commands.append(f"# Launch '{phase}' phase")
+        commands.append("pids=()")
         commands.append(f"for i in {{0..{n_cases - 1}}}; do")
 
         srun_prefix = (
@@ -1579,10 +1580,21 @@ def _get_multi_run_commands(
             srun_cmd = f"{srun_prefix} \\\n         {executable} {phase} {case_name} &"
 
         commands.append(srun_cmd)
+        commands.append("    pids+=($!)")
         commands.append("done")
         commands.append("")
-        commands.append(f"# Wait for all '{phase}' phases to complete")
-        commands.append("wait || exit 1")
+        # A bare `wait` always returns 0, so wait for each step by its PID to
+        # get its exit status. A failed case then fails the job, and a
+        # dependent job with `afterok` does not start.
+        commands.append(f"# Wait for all '{phase}' phases, stop if one failed")
+        commands.append("rc=0")
+        commands.append('for pid in "${pids[@]}"; do')
+        commands.append('    wait "$pid" || rc=1')
+        commands.append("done")
+        commands.append("if [ $rc -ne 0 ]; then")
+        commands.append(f"    echo \"A case failed in the '{phase}' phase.\" >&2")
+        commands.append("    exit 1")
+        commands.append("fi")
         commands.append("")
 
     return commands

@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-12-21
+
+### Fixed
+
+- The script of `create_run_4x_script()` waits for each case by its process
+  ID and exits with status 1 if one case fails, without starting the next
+  phase. Before, the bare `wait` always returned 0, so the job ended as
+  COMPLETED and a job depending on it with `afterok` (such as the NetCDF
+  conversion of `submit_output_conversion()`) started on incomplete output.
+
 ## 2026-12-16
 
 ### Added
