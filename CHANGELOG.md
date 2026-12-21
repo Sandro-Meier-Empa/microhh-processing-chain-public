@@ -2,6 +2,11 @@
 
 ## 2026-12-21
 
+### Fixed
+
+- `PreProcessing.validate()` checks that the `sourcelist` of 3D sources has
+  no `te` or `qe`. Before, the check ran for Gaussian sources only.
+
 ### Changed
 
 - Merged with `main`, whose 2026-12-16 change also overwrites `[master]

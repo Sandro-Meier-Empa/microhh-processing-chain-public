@@ -9,6 +9,3 @@ data/
 __pycache__
 
 pyrightconfig.json
-
-# Local DIPlib checkout
-diplib/

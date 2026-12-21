@@ -233,6 +233,37 @@ def test_3d_source_check_keeps_sourcelist_with_heat(tmp_path: Path) -> None:
     assert case.config["source"]["sourcelist"] == ["co2", "co"]
 
 
+@pytest.mark.parametrize("name", ["te", "qe"])
+def test_3d_source_list_rejects_heat_and_moisture_names(
+    tmp_path: Path, name: str
+) -> None:
+    case = _make_case(tmp_path)
+    case.modify_ini({"source": {"swsource": "3d", "sourcelist": ["co2", name]}})
+    # Without __init__, which checks the executable and may connect over SSH.
+    pre_processing = pre.PreProcessing.__new__(pre.PreProcessing)
+    pre_processing.case = case
+
+    with pytest.raises(ValueError, match="'swheat' and 'swmoisture'"):
+        pre_processing._check_source_setup()
+
+
+def test_3d_source_list_check_skips_gaussian_sources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Regression: the check ran for Gaussian sources only, never for 3D ones.
+    case = _make_case(tmp_path)
+    case.modify_ini({"source": {"swsource": "gaussian", "sourcelist": ["te"]}})
+    pre_processing = pre.PreProcessing.__new__(pre.PreProcessing)
+    pre_processing.case = case
+    # Skip the Gaussian source checks, which need a full INI file.
+    keep = {"_check_source_setup", "_check_3d_source_list"}
+    for name in dir(pre.PreProcessing):
+        if name.startswith("_check_") and name not in keep:
+            monkeypatch.setattr(pre_processing, name, lambda: None)
+
+    pre_processing._check_source_setup()
+
+
 def _make_gpu_setup(
     gpus_per_node: int = 1, cpus_per_task: Optional[int] = None
 ) -> cscs.AlpsSetup:

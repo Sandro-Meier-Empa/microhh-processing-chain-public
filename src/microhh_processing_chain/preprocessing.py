@@ -779,14 +779,6 @@ class PreProcessing:
                 raise ValueError(
                     "Alps setup requires 'ntasks_per_node' to validate nodes."
                 )
-        if self.alps_setup.cluster == "eiger":
-            expected_cores = (
-                self.case.config["master"]["npx"] * self.case.config["master"]["npy"]
-            )
-            if self.alps_setup.ntasks_per_node is None:
-                raise ValueError(
-                    "Alps setup requires 'ntasks_per_node' to validate nodes."
-                )
 
             requested_cores = self.alps_setup.ntasks_per_node * self.alps_setup.nodes
             if expected_cores != requested_cores:
@@ -1056,6 +1048,7 @@ class PreProcessing:
             return
 
         if self.case.config.get("source", "swsource", "0") == "3d":
+            self._check_3d_source_list()
             self._check_3d_source_files()
             return
 
@@ -1065,17 +1058,24 @@ class PreProcessing:
         self._check_source_list()
         self._check_tdep_source_location()
         self._check_tdep_source_strength()
-        self._check_3d_source_list()
 
     def _check_3d_source_list(self) -> None:
-        """Check whether the list in the ini file only contains valid source names."""
+        """Check that the sourcelist of 3D sources has no heat or moisture names.
+
+        The emission temperature 'te' and humidity 'qe' are read with ``swheat``
+        and ``swmoisture``, not as tracers of the sourcelist.
+
+        Raises:
+            ValueError: If 'te' or 'qe' is in the sourcelist.
+        """
         source_names = utils.object_to_list(
             self.case.config.get("source", "sourcelist", [])
         )
         if any(name in source_names for name in ["te", "qe"]):
             raise ValueError(
-                "The source names 'te' and 'qe' are are not accepted in the"
-                "'sourcelist' for 3D sources. Use the 'swheat' switch instead."
+                "The source names 'te' and 'qe' are not accepted in the "
+                "'sourcelist' of 3D sources. Use the 'swheat' and 'swmoisture' "
+                "switches instead."
             )
 
     def _check_3d_source_files(self) -> None:
