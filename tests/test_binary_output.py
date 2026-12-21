@@ -1,5 +1,6 @@
 """Tests for reading MicroHH binary output and converting it to NetCDF."""
 
+import struct
 from pathlib import Path
 from typing import Optional
 
@@ -44,10 +45,12 @@ def _write_case(directory: Path, endtime: int = 60) -> None:
                 f"endtime={endtime}",
                 "",
                 "[dump]",
+                "swdump=1",
                 "sampletime=60",
                 "dumplist=u,th",
                 "",
                 "[cross]",
+                "swcross=1",
                 "sampletime=60",
                 "crosslist=th,ch4_path",
                 "xz=10",
@@ -262,3 +265,299 @@ def test_convert_3d_fields_rejects_unknown_precision(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="quadruple"):
         binary_output.convert_3d_fields(tmp_path, "test.ini", precision="quadruple")
+
+
+def _restart_case(directory: Path, starttime: int, endtime: int) -> None:
+    """Move the time window of the namelist written by _write_case."""
+    ini = directory / "test.ini"
+    lines = ini.read_text().splitlines()
+    lines = [
+        f"starttime={starttime}"
+        if line.startswith("starttime=")
+        else f"endtime={endtime}"
+        if line.startswith("endtime=")
+        else line
+        for line in lines
+    ]
+    ini.write_text("\n".join(lines) + "\n")
+
+
+def _write_fields(
+    directory: Path, variables: tuple[str, ...], times: tuple[int, ...], seed: int
+) -> dict[tuple[str, int], np.ndarray]:
+    """Write random 3D dumps and return them by (variable, time)."""
+    rng = np.random.default_rng(seed)
+    fields = {}
+    for var in variables:
+        for time in times:
+            fields[var, time] = rng.random(KTOT * JTOT * ITOT)
+            fields[var, time].tofile(directory / f"{var}.{time:07d}")
+    return fields
+
+
+@pytest.mark.parametrize("nprocs", [1, 2])
+def test_convert_3d_fields_appends_restart(tmp_path: Path, nprocs: int) -> None:
+    _write_case(tmp_path, endtime=60)
+    fields = _write_fields(tmp_path, ("u", "th"), (0, 60), seed=2)
+    binary_output.convert_3d_fields(tmp_path, "test.ini", precision="double")
+
+    # Restart at 60 s in the same directory: the dump at 60 s exists already.
+    fields.update(_write_fields(tmp_path, ("u", "th"), (120, 180), seed=3))
+    _restart_case(tmp_path, starttime=60, endtime=180)
+    failed = binary_output.convert_3d_fields(
+        tmp_path, "test.ini", precision="double", append=True, nprocs=nprocs
+    )
+
+    assert failed == []
+    for var in ("u", "th"):
+        with xr.open_dataset(tmp_path / f"{var}.nc", decode_times=False) as ds:
+            np.testing.assert_allclose(ds["time"], [0, 60, 120, 180])
+            for t, time in enumerate((0, 60, 120, 180)):
+                np.testing.assert_allclose(
+                    ds[var][t], fields[var, time].reshape(KTOT, JTOT, ITOT)
+                )
+
+
+def test_convert_3d_fields_appends_to_other_directory(tmp_path: Path) -> None:
+    first = tmp_path / "first"
+    restart = tmp_path / "restart"
+    first.mkdir()
+    restart.mkdir()
+    _write_case(first, endtime=60)
+    fields = _write_fields(first, ("th",), (0, 60), seed=4)
+    binary_output.convert_3d_fields(
+        first, "test.ini", variables="th", precision="double"
+    )
+
+    # A restart in a new directory holds the restart field and its new dumps.
+    _write_case(restart)
+    _restart_case(restart, starttime=60, endtime=120)
+    fields["th", 60].tofile(restart / "th.0000060")
+    fields.update(_write_fields(restart, ("th",), (120,), seed=5))
+    failed = binary_output.convert_3d_fields(
+        restart,
+        "test.ini",
+        variables="th",
+        precision="double",
+        output_directory=first,
+        append=True,
+    )
+
+    assert failed == []
+    assert not (restart / "th.nc").exists()
+    with xr.open_dataset(first / "th.nc", decode_times=False) as ds:
+        np.testing.assert_allclose(ds["time"], [0, 60, 120])
+        np.testing.assert_allclose(
+            ds["th"][2], fields["th", 120].reshape(KTOT, JTOT, ITOT)
+        )
+
+
+def test_convert_cross_sections_appends_restart(tmp_path: Path) -> None:
+    _write_case(tmp_path, endtime=60)
+    rng = np.random.default_rng(6)
+    xz = {}
+    path = {}
+
+    def write(times: tuple[int, ...]) -> None:
+        for time in times:
+            for index in (0, 2):
+                xz[index, time] = rng.random(KTOT * ITOT)
+                xz[index, time].tofile(tmp_path / f"th.xz.000.{index:05d}.{time:07d}")
+            path[time] = rng.random(JTOT * ITOT)
+            path[time].tofile(tmp_path / f"ch4_path.xy.000.{time:07d}")
+
+    write((0, 60))
+    binary_output.convert_cross_sections(tmp_path, "test.ini", precision="double")
+    write((120,))
+    _restart_case(tmp_path, starttime=60, endtime=120)
+    failed = binary_output.convert_cross_sections(
+        tmp_path, "test.ini", precision="double", append=True
+    )
+
+    assert failed == []
+    with xr.open_dataset(tmp_path / "th.xz.nc", decode_times=False) as ds:
+        np.testing.assert_allclose(ds["time"], [0, 60, 120])
+        for k, index in enumerate((0, 2)):
+            np.testing.assert_allclose(
+                ds["th"][2, :, k, :], xz[index, 120].reshape(KTOT, ITOT)
+            )
+    with xr.open_dataset(tmp_path / "ch4_path.xy.nc", decode_times=False) as ds:
+        np.testing.assert_allclose(ds["time"], [0, 60, 120])
+        np.testing.assert_allclose(ds["ch4_path"][2], path[120].reshape(JTOT, ITOT))
+
+
+def test_append_creates_missing_file(tmp_path: Path) -> None:
+    _write_case(tmp_path)
+    _write_fields(tmp_path, ("th",), (0, 60), seed=7)
+
+    failed = binary_output.convert_3d_fields(
+        tmp_path, "test.ini", variables="th", append=True
+    )
+
+    assert failed == []
+    with xr.open_dataset(tmp_path / "th.nc", decode_times=False) as ds:
+        np.testing.assert_allclose(ds["time"], [0, 60])
+
+
+def test_append_and_overwrite_raise(tmp_path: Path) -> None:
+    _write_case(tmp_path)
+
+    with pytest.raises(ValueError, match="append"):
+        binary_output.convert_3d_fields(
+            tmp_path, "test.ini", append=True, overwrite=True
+        )
+    with pytest.raises(ValueError, match="append"):
+        binary_output.convert_cross_sections(
+            tmp_path, "test.ini", append=True, overwrite=True
+        )
+
+
+def test_append_to_mismatching_file_is_reported(tmp_path: Path) -> None:
+    _write_case(tmp_path, endtime=60)
+    _write_fields(tmp_path, ("th",), (0, 60, 120), seed=8)
+    for index in (0, 2):
+        for time in (0, 60, 120):
+            np.ones(KTOT * ITOT).tofile(tmp_path / f"th.xz.000.{index:05d}.{time:07d}")
+    binary_output.convert_3d_fields(tmp_path, "test.ini", variables="th", kmax=1)
+    binary_output.convert_cross_sections(
+        tmp_path, "test.ini", variables="th", indexes=[0]
+    )
+
+    _restart_case(tmp_path, starttime=60, endtime=120)
+    failed_3d = binary_output.convert_3d_fields(
+        tmp_path, "test.ini", variables="th", append=True
+    )
+    failed_2d = binary_output.convert_cross_sections(
+        tmp_path, "test.ini", variables="th", append=True
+    )
+
+    assert failed_3d == [tmp_path / "th.nc"]
+    assert failed_2d == [tmp_path / "th.xz.nc"]
+    # The existing files are left as they were.
+    with xr.open_dataset(tmp_path / "th.nc", decode_times=False) as ds:
+        np.testing.assert_allclose(ds["time"], [0, 60])
+    with xr.open_dataset(tmp_path / "th.xz.nc", decode_times=False) as ds:
+        np.testing.assert_allclose(ds["time"], [0, 60])
+
+
+def test_conversion_returns_failed_files(tmp_path: Path) -> None:
+    _write_case(tmp_path)
+    _write_fields(tmp_path, ("th",), (0, 60), seed=9)
+
+    failed_3d = binary_output.convert_3d_fields(
+        tmp_path, "test.ini", variables=["th", "qt"]
+    )
+    failed_2d = binary_output.convert_cross_sections(
+        tmp_path, "test.ini", variables=["qt"]
+    )
+
+    assert failed_3d == [tmp_path / "qt.nc"]
+    assert not (tmp_path / "qt.nc").exists()
+    assert (tmp_path / "th.nc").exists()
+    # qt has no cross-section in any mode, so both modes of the .ini fail.
+    assert sorted(failed_2d) == [tmp_path / "qt.xy.nc", tmp_path / "qt.xz.nc"]
+
+
+def test_failed_append_is_retried(tmp_path: Path) -> None:
+    _write_case(tmp_path, endtime=60)
+    fields = _write_fields(tmp_path, ("th",), (0, 60), seed=10)
+    binary_output.convert_3d_fields(tmp_path, "test.ini", variables="th")
+
+    # A truncated dump fails, and the time must not count as written.
+    _restart_case(tmp_path, starttime=60, endtime=120)
+    np.zeros(5).tofile(tmp_path / "th.0000120")
+    failed = binary_output.convert_3d_fields(
+        tmp_path, "test.ini", variables="th", precision="double", append=True
+    )
+    assert failed == [tmp_path / "th.nc"]
+
+    fields.update(_write_fields(tmp_path, ("th",), (120,), seed=11))
+    failed = binary_output.convert_3d_fields(
+        tmp_path, "test.ini", variables="th", precision="double", append=True
+    )
+
+    assert failed == []
+    with xr.open_dataset(tmp_path / "th.nc", decode_times=False) as ds:
+        np.testing.assert_allclose(ds["time"], [0, 60, 120])
+        np.testing.assert_allclose(
+            ds["th"][2], fields["th", 120].reshape(KTOT, JTOT, ITOT)
+        )
+
+
+def test_incomplete_cross_section_time_is_retried(tmp_path: Path) -> None:
+    _write_case(tmp_path, endtime=60)
+    for index in (0, 2):
+        for time in (0, 60):
+            np.ones(KTOT * ITOT).tofile(tmp_path / f"th.xz.000.{index:05d}.{time:07d}")
+    binary_output.convert_cross_sections(tmp_path, "test.ini", variables="th")
+
+    # Only the first index of 120 s exists yet.
+    _restart_case(tmp_path, starttime=60, endtime=120)
+    np.full(KTOT * ITOT, 2.0).tofile(tmp_path / "th.xz.000.00000.0000120")
+    binary_output.convert_cross_sections(
+        tmp_path, "test.ini", variables="th", append=True
+    )
+    np.full(KTOT * ITOT, 3.0).tofile(tmp_path / "th.xz.000.00002.0000120")
+    binary_output.convert_cross_sections(
+        tmp_path, "test.ini", variables="th", append=True
+    )
+
+    with xr.open_dataset(tmp_path / "th.xz.nc", decode_times=False) as ds:
+        np.testing.assert_allclose(ds["time"], [0, 60, 120])
+        np.testing.assert_allclose(ds["th"][2, :, 0, :], 2.0)
+        np.testing.assert_allclose(ds["th"][2, :, 1, :], 3.0)
+
+
+def test_cross_section_without_times_in_window_fails(tmp_path: Path) -> None:
+    _write_case(tmp_path)
+    np.ones(KTOT * ITOT).tofile(tmp_path / "th.xz.000.00000.0000000")
+
+    failed = binary_output.convert_cross_sections(
+        tmp_path, "test.ini", variables="th", start_time=600, end_time=600
+    )
+
+    assert tmp_path / "th.xz.nc" in failed
+    assert not (tmp_path / "th.xz.nc").exists()
+
+
+def test_switch_written_as_true_is_on(tmp_path: Path) -> None:
+    _write_case(tmp_path)
+    ini = tmp_path / "test.ini"
+    ini.write_text(ini.read_text().replace("swdump=1", "swdump=true"))
+    _write_fields(tmp_path, ("u", "th"), (0, 60), seed=12)
+
+    assert binary_output.convert_3d_fields(tmp_path, "test.ini") == []
+    assert (tmp_path / "th.nc").exists()
+
+
+def test_doubledump_appends_extra_dumps(tmp_path: Path) -> None:
+    _write_case(tmp_path, endtime=60)
+    ini = tmp_path / "test.ini"
+    ini.write_text(ini.read_text().replace("swdump=1", "swdump=1\nswdoubledump=1"))
+
+    def write_time(time: int, dt: int) -> None:
+        # time.<otime> holds the iteration time and time step [ns].
+        (tmp_path / f"time.{time:07d}").write_bytes(
+            struct.pack("=QQi", time * 10**9, dt * 10**9, 0)
+        )
+
+    # The extra dump is one time step (here exactly 1 s) before the regular one.
+    fields = _write_fields(tmp_path, ("th",), (0, 59, 60), seed=13)
+    write_time(60, 1)
+    binary_output.convert_3d_fields(
+        tmp_path, "test.ini", variables="th", precision="double"
+    )
+    fields.update(_write_fields(tmp_path, ("th",), (119, 120), seed=14))
+    write_time(120, 1)
+    _restart_case(tmp_path, starttime=60, endtime=120)
+    failed = binary_output.convert_3d_fields(
+        tmp_path, "test.ini", variables="th", precision="double", append=True
+    )
+
+    assert failed == []
+    with xr.open_dataset(tmp_path / "th.nc", decode_times=False) as ds:
+        np.testing.assert_allclose(ds["time"], [0, 59, 60, 119, 120])
+        for t, time in enumerate((0, 59, 60, 119, 120)):
+            np.testing.assert_allclose(
+                ds["th"][t], fields["th", time].reshape(KTOT, JTOT, ITOT)
+            )

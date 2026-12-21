@@ -42,8 +42,59 @@
 
 ## 2026-12-15
 
+### Added
+
+- `postprocessing.submit_output_conversion()` writes and submits one Slurm job
+  that converts the binary output of one or more cases to NetCDF, one process
+  per case. Pass the simulation job as `after` to start it when the simulation
+  has finished (`dependency_type="afterok"` by default; Slurm cancels the job
+  if the simulation fails). By default, every time of every 3D dump
+  (`[dump] dumplist`) and cross-section (`[cross] crosslist`) is converted;
+  `vars_3d`, `vars_2d`, `start_time`, `end_time`, `sample_time_3d` and
+  `sample_time_2d` select less. With `restart=True`, the new times are
+  appended to the existing NetCDF files, which `existing_output` can point to
+  for a restart in a new case directory. It needs the job dependencies of
+  `SlurmJob.start()` in `cscs` (branch `feature_slurm_job_dependencies`),
+  which also reject a simulation job on another cluster.
+- `python -m microhh_processing_chain.convert_output` converts the output of
+  one case from the command line. It exits with status 1 if a file could not
+  be written.
+- `convert_3d_fields()`, `convert_cross_sections()`,
+  `PostProcessing.create_3d_output()` and `create_2d_output()` take
+  `append`, which adds the times later than the last time of an existing
+  NetCDF file to that file, and `output_directory`. An existing file whose
+  variable, coordinates or cross-section indices differ is not changed and
+  is reported as failed.
+
+### Changed
+
+- The conversion functions above return the NetCDF files that could not be
+  written instead of `None`. A 3D variable without any dump file no longer
+  leaves an empty NetCDF file, and is reported as failed. A cross-section mode
+  without files of a variable is only reported if the variable has no
+  cross-sections in any mode, since `xy` is added for vertically integrated
+  variables only.
+- `variables` of `PostProcessing.create_3d_output()` and `create_2d_output()`
+  defaults to `[dump] dumplist` and `[cross] crosslist`.
+- Without `variables`, `convert_3d_fields()` and `convert_cross_sections()`
+  convert nothing if `[dump] swdump` or `[cross] swcross` is off, as MicroHH
+  then writes no output. Before, they tried the lists anyway.
+- Surface cross-sections are recognised from a file at any time, not only at
+  the start time, so a restart in a new directory converts them as well.
+- A time is written to the NetCDF file after its data (for cross-sections,
+  after all its indices). A time whose read failed stays masked, and an
+  append writes it again instead of skipping it.
+- A cross-section file without any time in the selected window is removed
+  and reported as failed, like a 3D variable without dumps.
+
 ### Fixed
 
+- `swdump`, `swcross` and `swdoubledump` written as `true` count as on, as in
+  MicroHH. Before, only `1` did.
+- With `swdoubledump`, the extra dump one time step before a regular dump is
+  found when its time is a whole number in units of `iotimeprec`. Before,
+  `round()` rounded such a time down by one unit half of the time, and the
+  dump was skipped.
 - A job script for a single case on a GPU node gives MicroHH the CPU cores of
   its GPU: `srun` is called with `--cpus-per-task`. Before, Slurm bound the
   model to one core, on which the statistics took 10 to 28 s per sample instead
