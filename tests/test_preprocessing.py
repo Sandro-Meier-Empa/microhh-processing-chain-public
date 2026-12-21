@@ -70,69 +70,98 @@ def test_missing_wallclock_limit_is_set_from_slurm_run_time(
     assert not _warnings(caplog)
 
 
-def test_shorter_slurm_run_time_logs_warning(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+@pytest.mark.parametrize("existing", ["12", "0.25"])
+def test_existing_wallclock_limit_is_replaced_by_slurm_run_time(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, existing: str
 ) -> None:
-    case = _make_case(tmp_path, wallclocklimit="12")
-    ini_before = case.ini_file_path.read_text()
+    case = _make_case(tmp_path, wallclocklimit=existing)
 
     with caplog.at_level(logging.INFO, logger=_LOGGER_NAME):
         pre._ensure_wallclock_limit(case, _make_setup("06:00:00"))
+
+    assert not _warnings(caplog)
+    assert case.config["master"]["wallclocklimit"] == 6.0
+    assert Namelist(case.ini_file_path)["master"]["wallclocklimit"] == 6.0
+
+
+def test_short_run_time_sets_wallclock_limit(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    case = _make_case(tmp_path)
+
+    with caplog.at_level(logging.INFO, logger=_LOGGER_NAME):
+        pre._ensure_wallclock_limit(case, _make_setup("00:30:00"))
+
+    assert case.config["master"]["wallclocklimit"] == 0.5
+    assert not _warnings(caplog)
+
+
+def test_run_time_within_microhh_reserve_logs_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    case = _make_case(tmp_path)
+
+    with caplog.at_level(logging.INFO, logger=_LOGGER_NAME):
+        pre._ensure_wallclock_limit(case, _make_setup("00:10:00"))
+
+    warnings = _warnings(caplog)
+    assert len(warnings) == 1
+    assert "first check" in warnings[0].getMessage()
+    assert case.config["master"]["wallclocklimit"] == pytest.approx(1.0 / 6.0)
+
+
+def test_wallclock_limit_override_is_written(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    case = _make_case(tmp_path, wallclocklimit="12")
+
+    with caplog.at_level(logging.INFO, logger=_LOGGER_NAME):
+        pre._ensure_wallclock_limit(case, _make_setup("06:00:00"), 5.5)
+
+    assert not _warnings(caplog)
+    assert Namelist(case.ini_file_path)["master"]["wallclocklimit"] == 5.5
+
+
+def test_wallclock_limit_override_longer_than_slurm_logs_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    case = _make_case(tmp_path)
+
+    with caplog.at_level(logging.INFO, logger=_LOGGER_NAME):
+        pre._ensure_wallclock_limit(case, _make_setup("06:00:00"), 12.0)
 
     warnings = _warnings(caplog)
     assert len(warnings) == 1
     assert "shorter than 'wallclocklimit'" in warnings[0].getMessage()
-    assert case.ini_file_path.read_text() == ini_before
+    assert case.config["master"]["wallclocklimit"] == 12.0
 
 
-def test_longer_slurm_run_time_keeps_existing_limit(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+def test_set_wallclock_limit_overrides_slurm_run_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    case = _make_case(tmp_path, wallclocklimit="0.25")
-    ini_before = case.ini_file_path.read_text()
+    # Without __init__, which checks the executable and may connect over SSH.
+    pre_processing = pre.PreProcessing.__new__(pre.PreProcessing)
+    pre_processing.case = _make_case(tmp_path)
+    pre_processing.alps_setup = _make_setup("01:00:00")
+    pre_processing._validated = False
+    pre_processing._wallclock_limit = None
+    # The minimal INI file has no grid; only the wall clock part of validate() runs.
+    checks = {name for name in dir(pre.PreProcessing) if name.startswith("_check_")}
+    for name in (checks - {"_check_ini_setup_valid"}) | {"_adjust_mpi_settings"}:
+        monkeypatch.setattr(pre_processing, name, lambda: None)
+    case = pre_processing.case
 
-    with caplog.at_level(logging.INFO, logger=_LOGGER_NAME):
-        pre._ensure_wallclock_limit(case, _make_setup("06:00:00"))
-
-    assert not _warnings(caplog)
-    assert case.config["master"]["wallclocklimit"] == 0.25
-    assert case.ini_file_path.read_text() == ini_before
-
-
-def test_minimum_run_time_sets_wallclock_limit(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    case = _make_case(tmp_path)
-
-    with caplog.at_level(logging.INFO, logger=_LOGGER_NAME):
-        pre._ensure_wallclock_limit(case, _make_setup("02:00:00"))
-
-    assert case.config["master"]["wallclocklimit"] == 2.0
-    assert not _warnings(caplog)
-
-
-@pytest.mark.parametrize("run_time", ["00:10:00", "00:15:00", "01:59:59"])
-def test_short_run_time_is_not_set(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture, run_time: str
-) -> None:
-    case = _make_case(tmp_path)
-    ini_before = case.ini_file_path.read_text()
-
-    with caplog.at_level(logging.INFO, logger=_LOGGER_NAME):
-        pre._ensure_wallclock_limit(case, _make_setup(run_time))
-
-    warnings = _warnings(caplog)
-    assert len(warnings) == 1
-    assert "Not setting 'wallclocklimit'" in warnings[0].getMessage()
+    pre_processing.set_wallclock_limit(0.75)
     assert case.config.get("master", "wallclocklimit", None) is None
-    assert case.ini_file_path.read_text() == ini_before
+    pre_processing.validate()
+    assert case.config["master"]["wallclocklimit"] == 0.75
 
+    # After validation the INI file is updated at once.
+    pre_processing.set_wallclock_limit(None)
+    assert case.config["master"]["wallclocklimit"] == 1.0
 
-def test_non_numeric_wallclock_limit_raises(tmp_path: Path) -> None:
-    case = _make_case(tmp_path, wallclocklimit="soon")
-
-    with pytest.raises(ValueError, match="wallclocklimit"):
-        pre._ensure_wallclock_limit(case, _make_setup("06:00:00"))
+    with pytest.raises(ValueError, match="positive"):
+        pre_processing.set_wallclock_limit(0)
 
 
 def test_3d_source_check_keeps_sourcelist_with_heat(tmp_path: Path) -> None:
@@ -176,15 +205,16 @@ def test_single_run_command_changes_into_case_directory(
     )
 
     prefix = f"srun --chdir={case.scratch_path} "
-    assert len(commands) == 2
-    assert all(command.startswith(prefix) for command in commands)
+    assert all(command.startswith(prefix) for command in commands[:2])
     assert commands[0] == f"{prefix}{case.scratch_path}/microhh init test"
     if jobreport_path is None:
+        assert len(commands) == 2
         assert commands[1] == f"{prefix}{case.scratch_path}/microhh run test"
     else:
-        assert commands[1] == (
-            f"{prefix}{jobreport_path} -- {case.scratch_path}/microhh run test"
-        )
+        assert commands[1:] == [
+            f"{prefix}{jobreport_path} -- {case.scratch_path}/microhh run test",
+            f"{jobreport_path} print {case.scratch_path}/jobreport_${{SLURM_JOB_ID}}",
+        ]
 
 
 def test_run_4x_script_with_one_case_runs_in_case_directory(tmp_path: Path) -> None:

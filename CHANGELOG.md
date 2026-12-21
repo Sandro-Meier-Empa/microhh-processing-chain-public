@@ -1,5 +1,23 @@
 # Changelog
 
+## 2026-12-16
+
+### Added
+
+- `PreProcessing.set_wallclock_limit()` overrides the `[master]
+  wallclocklimit` that `validate()` writes; `create_run_4x_script()` takes
+  `wallclock_limit` for the same purpose.
+- With `jobreport_path`, the script of a single case (`create_run_script()`)
+  prints the job report into the job output after the run.
+
+### Changed
+
+- `PreProcessing.validate()` and `create_run_4x_script()` always set `[master]
+  wallclocklimit` to the Slurm run time of the Alps setup, also when the INI
+  file has a value and for run times below 2 h. A warning is logged when the
+  limit is longer than the Slurm run time or not longer than the 10 minute
+  reserve of MicroHH.
+
 ## 2026-12-15
 
 ### Added
