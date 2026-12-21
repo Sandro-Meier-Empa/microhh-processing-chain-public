@@ -1,5 +1,32 @@
 # Changelog
 
+## 2026-12-22
+
+### Added
+
+- `PreProcessing.validate()` and `preprocessing.create_multi_run_script()` take
+  `wallclock_limit` [h], the time by which MicroHH has to be finished. It sets
+  `[master] wallclocklimit` instead of the Slurm run time, also for runs shorter
+  than 2 h. For these, 8 minutes are added, so that MicroHH stops 2 minutes
+  before the given time instead of 10: with 0.5 it stops after 28 minutes. The
+  default is unchanged.
+- `PreProcessing.get_restart_time()` returns the latest restart time in the case
+  directory, optionally not after a target time. Incomplete restarts, as left by
+  a job killed while saving, are skipped with a warning.
+- `preprocessing.create_multi_run_script()` takes `job_name`.
+- With `jobreport_path`, the job script of a single case prints the job report
+  into the job output after the run. The job still ends with the status of the
+  run.
+- `PreProcessing.validate()` raises a `ValueError` if the `sourcelist` of 3D
+  sources contains `me`, `te` or `qe`, which MicroHH reads with `swheat` and
+  `swmoisture` instead.
+
+### Fixed
+
+- `PreProcessing.validate()` no longer adds `me`, `te` or `qe` to the `sourcelist`
+  of a 3D source case with `swheat` or `swmoisture`. Before, the next change of
+  the `.ini` file wrote them to it.
+
 ## 2026-12-21
 
 ### Added

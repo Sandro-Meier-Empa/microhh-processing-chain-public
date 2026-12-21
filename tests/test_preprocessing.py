@@ -1,6 +1,8 @@
 """Tests for the pre-processing helpers."""
 
 import logging
+import shutil
+import subprocess
 from pathlib import Path
 from typing import Optional
 
@@ -154,6 +156,191 @@ def test_short_run_time_is_not_set(
     assert case.ini_file_path.read_text() == ini_before
 
 
+@pytest.mark.parametrize(
+    ("wallclock_limit", "minutes"), [(0.5, 38), (1.5, 98), (2.0, 120), (5.5, 330)]
+)
+def test_wallclock_limit_override(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    wallclock_limit: float,
+    minutes: float,
+) -> None:
+    # Below 2 h, 8 of the 10 minutes MicroHH keeps in reserve are added.
+    case = _make_case(tmp_path, wallclocklimit="12")
+
+    with caplog.at_level(logging.INFO, logger=_LOGGER_NAME):
+        pre._sync_wallclock_limit(case, _make_setup("06:00:00"), wallclock_limit)
+
+    on_disk = Namelist(case.ini_file_path)["master"]["wallclocklimit"]
+    assert on_disk == pytest.approx(minutes / 60.0)
+    assert case.config["master"]["wallclocklimit"] == on_disk
+    assert not _warnings(caplog)
+
+
+def test_wallclock_limit_override_applies_to_short_slurm_run_time(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    case = _make_case(tmp_path)
+
+    with caplog.at_level(logging.INFO, logger=_LOGGER_NAME):
+        pre._sync_wallclock_limit(case, _make_setup("00:30:00"), 0.5)
+
+    assert case.config["master"]["wallclocklimit"] == pytest.approx(38.0 / 60.0)
+    assert not _warnings(caplog)
+
+
+def test_wallclock_limit_override_longer_than_slurm_logs_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    case = _make_case(tmp_path)
+
+    with caplog.at_level(logging.INFO, logger=_LOGGER_NAME):
+        pre._sync_wallclock_limit(case, _make_setup("06:00:00"), 12.0)
+
+    warnings = _warnings(caplog)
+    assert len(warnings) == 1
+    assert "shorter than the wall clock limit" in warnings[0].getMessage()
+    assert case.config["master"]["wallclocklimit"] == 12.0
+
+
+@pytest.mark.parametrize("wallclock_limit", [-1.0, 0.0, 2.0 / 60.0])
+def test_too_short_wallclock_limit_override_raises(
+    tmp_path: Path, wallclock_limit: float
+) -> None:
+    case = _make_case(tmp_path, wallclocklimit="6")
+
+    with pytest.raises(ValueError, match="'wallclock_limit'"):
+        pre._sync_wallclock_limit(case, _make_setup("06:00:00"), wallclock_limit)
+
+    assert Namelist(case.ini_file_path)["master"]["wallclocklimit"] == 6
+
+
+def _make_pre_processing(case: init.Case) -> pre.PreProcessing:
+    """Create a PreProcessing without the executable checks of __init__."""
+    pre_processing = pre.PreProcessing.__new__(pre.PreProcessing)
+    pre_processing.case = case
+    pre_processing.alps_setup = _make_setup("01:00:00")
+    pre_processing._validated = False
+    return pre_processing
+
+
+def test_validate_passes_wallclock_limit_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = _make_case(tmp_path)
+    pre_processing = _make_pre_processing(case)
+    # The minimal INI file has no grid; only the wall clock part of validate() runs.
+    checks = {name for name in dir(pre.PreProcessing) if name.startswith("_check_")}
+    for name in (checks - {"_check_ini_setup_valid"}) | {"_adjust_mpi_settings"}:
+        monkeypatch.setattr(pre_processing, name, lambda: None)
+
+    pre_processing.validate(wallclock_limit=0.75)
+    assert case.config["master"]["wallclocklimit"] == pytest.approx(53.0 / 60.0)
+
+    pre_processing.validate()
+    assert case.config.get("master", "wallclocklimit", None) is None
+
+
+def test_3d_source_check_keeps_sourcelist(tmp_path: Path) -> None:
+    # Regression: 'me', 'te' and 'qe' were added to the sourcelist of the case.
+    case = _make_case(tmp_path)
+    case.modify_ini(
+        {
+            "source": {
+                "swsource": "3d",
+                "sourcelist": ["co2", "co"],
+                "swheat": True,
+                "swmoisture": True,
+            }
+        }
+    )
+    for name in ("co2", "co", "me", "te", "qe"):
+        (case.directory / f"{name}_emission.0000000").touch()
+
+    _make_pre_processing(case)._check_source_setup()
+
+    assert case.config["source"]["sourcelist"] == ["co2", "co"]
+
+
+@pytest.mark.parametrize("name", ["me", "te", "qe"])
+def test_3d_source_list_rejects_heat_and_moisture_names(
+    tmp_path: Path, name: str
+) -> None:
+    case = _make_case(tmp_path)
+    case.modify_ini({"source": {"swsource": "3d", "sourcelist": ["co2", name]}})
+
+    with pytest.raises(ValueError, match="'swheat' and 'swmoisture'"):
+        _make_pre_processing(case)._check_source_setup()
+
+
+def _write_restart(case: init.Case, timestr: str, names: tuple[str, ...]) -> None:
+    """Create empty restart files of the given fields."""
+    for name in ("time", *names):
+        (case.directory / f"{name}.{timestr}").touch()
+
+
+def test_get_restart_time_returns_latest_up_to_target(tmp_path: Path) -> None:
+    case = _make_case(tmp_path)
+    for timestr in ("0000000", "0003600", "0007200"):
+        _write_restart(case, timestr, ("u", "v", "w"))
+    (case.directory / "time.nc").touch()
+    pre_processing = _make_pre_processing(case)
+
+    assert pre_processing.get_restart_time() == 7200
+    assert pre_processing.get_restart_time(target=7200) == 7200
+    assert pre_processing.get_restart_time(target=7199) == 3600
+
+
+def test_get_restart_time_uses_iotimeprec(tmp_path: Path) -> None:
+    case = _make_case(tmp_path)
+    case.modify_ini({"time": {"iotimeprec": -1}})
+    _write_restart(case, "0000003", ("u", "v", "w"))
+
+    # 3 * 0.1 is 0.30000000000000004, unlike the start time in the INI file
+    assert _make_pre_processing(case).get_restart_time() == 0.3
+
+
+def test_get_restart_time_skips_incomplete_restart(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    case = _make_case(tmp_path)
+    case.modify_ini({"fields": {"slist": ["co2", "co"]}})
+    _write_restart(case, "0003600", ("u", "v", "w", "co2", "co"))
+    _write_restart(case, "0007200", ("u", "v", "w", "co2"))
+
+    with caplog.at_level(logging.WARNING, logger=_LOGGER_NAME):
+        assert _make_pre_processing(case).get_restart_time() == 3600
+
+    assert "no file of co." in _warnings(caplog)[0].getMessage()
+
+
+def test_get_restart_time_without_restart_raises(tmp_path: Path) -> None:
+    case = _make_case(tmp_path)
+    pre_processing = _make_pre_processing(case)
+
+    with pytest.raises(FileNotFoundError, match="No complete restart in"):
+        pre_processing.get_restart_time()
+
+    _write_restart(case, "0003600", ("u", "v", "w"))
+    with pytest.raises(FileNotFoundError, match="at or before 60 s"):
+        pre_processing.get_restart_time(target=60)
+
+
+def _run_bash(
+    tmp_path: Path, fakes: str, commands: list[str], env: dict[str, str]
+) -> subprocess.CompletedProcess[str]:
+    """Run job script commands in bash after the definitions in `fakes`."""
+    script = tmp_path / "run.sh"
+    script.write_text(fakes + "\n".join(commands) + "\n")
+    return subprocess.run(
+        [shutil.which("bash") or "bash", str(script)],
+        env={"PATH": "/usr/bin:/bin", **env},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
 def _make_gpu_setup(
     gpus_per_node: int = 1, cpus_per_task: Optional[int] = None
 ) -> cscs.AlpsSetup:
@@ -181,15 +368,34 @@ def test_single_run_command_changes_into_case_directory(
     )
 
     prefix = f"srun --chdir={case.scratch_path} "
-    assert len(commands) == 2
-    assert all(command.startswith(prefix) for command in commands)
+    assert all(command.startswith(prefix) for command in commands[:2])
     assert commands[0] == f"{prefix}{case.scratch_path}/microhh init test"
     if jobreport_path is None:
-        assert commands[1] == f"{prefix}{case.scratch_path}/microhh run test"
+        assert commands[1:] == [f"{prefix}{case.scratch_path}/microhh run test"]
     else:
-        assert commands[1] == (
-            f"{prefix}{jobreport_path} -- {case.scratch_path}/microhh run test"
-        )
+        assert commands[1:] == [
+            f"{prefix}{jobreport_path} -- {case.scratch_path}/microhh run test",
+            "status=$?",
+            f"{jobreport_path} print {case.scratch_path}/jobreport_${{SLURM_JOB_ID}}",
+            "exit $status",
+        ]
+
+
+@pytest.mark.parametrize("status", [0, 3])
+def test_single_run_with_jobreport_keeps_exit_status(
+    tmp_path: Path, status: int
+) -> None:
+    # The report is printed last; its status must not hide a failed run.
+    case = _make_case(tmp_path)
+    commands = pre._get_single_run_command(
+        ["run"], case=case, jobreport_path="jobreport"
+    )
+    fakes = f'srun() {{ return {status}; }}\njobreport() {{ echo "$@"; }}\n'
+
+    result = _run_bash(tmp_path, fakes, commands, {"SLURM_JOB_ID": "42"})
+
+    assert result.returncode == status
+    assert result.stdout == f"print {case.scratch_path}/jobreport_42\n"
 
 
 def test_single_run_command_requests_cpus(tmp_path: Path) -> None:
@@ -314,6 +520,61 @@ def test_multi_run_script_spreads_cases_over_nodes(
     # The job fails if any case fails
     assert '    wait "$pid" || status=1' in lines
     assert lines[-1] == "exit $status"
+
+
+def test_multi_run_script_takes_job_name_and_wallclock_limit(tmp_path: Path) -> None:
+    cases = _make_multi_node_cases(tmp_path, 4)
+
+    slurm_job = pre.create_multi_run_script(
+        cases,
+        _make_multi_node_setup(nodes=1),
+        scratch_path=tmp_path,
+        job_name="plumes",
+        wallclock_limit=1.0,
+    )
+
+    assert Path(slurm_job.path).name == "run_microhh_4x.sbatch"
+    assert "#SBATCH --job-name=plumes" in Path(slurm_job.path).read_text().splitlines()
+    for case in cases:
+        assert case.config["master"]["wallclocklimit"] == pytest.approx(68.0 / 60.0)
+
+
+# Stand in for scontrol and srun: srun records the phase in the case directory
+# and fails with status 3 in the directories listed in FAIL_DIRS.
+_FAKE_SRUN = """scontrol() {
+    echo nid001
+}
+srun() {
+    local dir
+    for arg in "$@"; do
+        case "$arg" in --chdir=*) dir="${arg#--chdir=}" ;; esac
+    done
+    local phase="${@: -2:1}"
+    touch "$dir/$phase.started"
+    for fail in $FAIL_DIRS; do
+        [ "$dir" = "$fail" ] && return 3
+    done
+    return 0
+}
+"""
+
+
+@pytest.mark.parametrize("failing", [[], [0], [2], [1, 3]])
+def test_multi_run_fails_if_a_case_fails(tmp_path: Path, failing: list[int]) -> None:
+    # The job status decides whether an `afterok` dependency starts.
+    cases = _make_multi_node_cases(tmp_path, 4)
+    commands = pre._get_multi_run_commands(
+        ["init", "run"], cases, cpus_per_task_per_case=72, gpus_per_node=4
+    )
+    fail_dirs = " ".join(str(cases[index].scratch_path) for index in failing)
+
+    result = _run_bash(tmp_path, _FAKE_SRUN, commands, {"FAIL_DIRS": fail_dirs})
+
+    assert result.returncode == (1 if failing else 0), result.stderr
+    for index, case in enumerate(cases):
+        assert (case.scratch_path / "init.started").exists()
+        # A failed phase skips the later phases of that case only.
+        assert (case.scratch_path / "run.started").exists() == (index not in failing)
 
 
 def test_multi_run_script_rejects_more_cases_than_gpus(tmp_path: Path) -> None:
