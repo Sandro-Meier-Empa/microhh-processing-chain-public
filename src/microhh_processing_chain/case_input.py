@@ -14,6 +14,8 @@ from zoneinfo import ZoneInfo
 
 import ls2d
 import microhhpy
+import microhhpy.constants
+import microhhpy.utils
 import numpy as np
 import pandas as pd
 import xarray as xr
@@ -1057,23 +1059,16 @@ class InitialBoundaryConditions:
         )
 
         # TODO: Init soil from HiHydroSoil. For now spatially homogeneous.
-        soil = microhhpy.land.Land_surface_input(
-            self.domain.itot,
-            self.domain.jtot,
-            4,
-            exclude_veg=True,
-            debug=True,
-            float_type=self.float_type,
-        )
-
-        soil.theta_soil[:, :, :] = self.era5_les_input_mean.theta_soil.values[
-            ::-1, None, None
-        ]
-        soil.t_soil[:, :, :] = self.era5_les_input_mean.t_soil.values[::-1, None, None]
-        soil.index_soil[:, :, :] = (
-            int(self.era5_les_input_mean.type_soil) - 1
-        )  # FORTRAN -> C
-        soil.to_binaries(path=str(self._working_dir), allow_overwrite=True)
+        era5_mean = self.era5_les_input_mean
+        soil_fields = {
+            "theta_soil": era5_mean.theta_soil.values[::-1, None, None],
+            "t_soil": era5_mean.t_soil.values[::-1, None, None],
+            "index_soil": int(era5_mean.type_soil) - 1,  # FORTRAN -> C
+        }
+        soil_shape = (len(z_soil), self.domain.jtot, self.domain.itot)
+        for name, values in soil_fields.items():
+            field = np.full(soil_shape, values, dtype=self.float_type)
+            field.tofile(f"{self._working_dir}/{name}.0000000")
 
         # Create SSTs from ERA5.
         sst_in, sst_lons, sst_lats = self._get_era5_sst()
@@ -1083,8 +1078,7 @@ class InitialBoundaryConditions:
             sst_lats,
             self.domain.lon,
             self.domain.lat,
-            float_type=self.float_type,
-        )
+        ).astype(self.float_type)
 
         if np.any(np.isnan(sst_les)):
             logger.warning("SSTs contain NaNs! Setting to 290K...")

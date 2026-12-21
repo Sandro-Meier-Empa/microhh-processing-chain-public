@@ -173,6 +173,10 @@ class _NcFileWriter:
         precision: Precision of the NetCDF variables, or None for the
             precision of the run.
         compression: Enable zlib compression of the data variable.
+        least_significant_digit: Number of decimals of the data variable to
+            keep, e.g. 3 for 0.001. The values are rounded before they are
+            compressed, which makes the file about 2 to 3 times smaller for
+            turbulent fields. None keeps all digits.
         append: Open an existing file for appending.
 
     Attributes:
@@ -194,6 +198,7 @@ class _NcFileWriter:
         dimensions: dict[str, Union[range, list[int]]],
         precision: Optional[Precision] = None,
         compression: bool = True,
+        least_significant_digit: Optional[int] = None,
         append: bool = False,
     ) -> None:
         self.appending = append and Path(filename).is_file()
@@ -229,7 +234,11 @@ class _NcFileWriter:
 
         ordered = tuple(d for d in self._ORDERED_DIMS if d in dimensions)
         self.var = self.ncfile.createVariable(
-            varname, nc_type, ordered, zlib=compression
+            varname,
+            nc_type,
+            ordered,
+            zlib=compression,
+            least_significant_digit=least_significant_digit,
         )
 
     def _open_existing(
@@ -735,6 +744,7 @@ class _FieldConfig:
     overwrite: bool
     output_directory: Path
     append: bool
+    least_significant_digit: Optional[int] = None
 
 
 def _available_dump_times(directory: Path) -> set[int]:
@@ -803,6 +813,7 @@ def _convert_field(variable: str, cfg: _FieldConfig) -> None:
         dim,
         cfg.precision,
         cfg.compression,
+        cfg.least_significant_digit,
         append=cfg.append,
     )
     try:
@@ -876,6 +887,7 @@ def convert_3d_fields(
     overwrite: bool = False,
     output_directory: Optional[Union[str, Path]] = None,
     append: bool = False,
+    least_significant_digit: Optional[int] = None,
 ) -> list[Path]:
     """Convert binary 3D field dumps to one NetCDF file per variable.
 
@@ -906,6 +918,12 @@ def convert_3d_fields(
         append: Add the times later than the last time of an existing NetCDF
             file to that file, e.g. after a restart. The variable and the
             coordinates must match. A missing file is created.
+        least_significant_digit: Number of decimals to keep, e.g. 3 for
+            0.001. The values are rounded before they are compressed, which
+            makes the files about 2 to 3 times smaller for turbulent fields.
+            The largest error is ``0.5 / 2**ceil(log2(10**digits))``, i.e.
+            4.9e-4 for 3. None keeps all digits. Needs ``compression`` to
+            save storage.
 
     Returns:
         NetCDF files that could not be written.
@@ -976,5 +994,6 @@ def convert_3d_fields(
         if output_directory is None
         else Path(output_directory),
         append=append,
+        least_significant_digit=least_significant_digit,
     )
     return _run_workers(_field_worker, variables_list, cfg, nprocs)

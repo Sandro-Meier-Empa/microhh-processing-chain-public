@@ -2,13 +2,47 @@
 
 ## 2026-12-21
 
-### Fixed
+### Changed
 
-- The script of `create_run_4x_script()` waits for each case by its process
-  ID and exits with status 1 if one case fails, without starting the next
-  phase. Before, the bare `wait` always returned 0, so the job ended as
-  COMPLETED and a job depending on it with `afterok` (such as the NetCDF
-  conversion of `submit_output_conversion()`) started on incomplete output.
+- Merged with `main`, whose 2026-12-16 change also overwrites `[master]
+  wallclocklimit` with the Slurm run time. `PreProcessing.validate()` and
+  `create_multi_run_script()` set it for every Slurm run time, also below
+  2 h, instead of removing it. A warning is logged when it is longer than the
+  Slurm run time or not longer than the 10 minute reserve of MicroHH.
+  `PreProcessing.set_wallclock_limit()` and the `wallclock_limit` argument of
+  `create_multi_run_script()` override the Slurm run time. The INI file is
+  only rewritten when the value changes.
+- The `srun` steps of `create_multi_run_script()` run with `--cpu-bind=none`,
+  as those of `create_run_4x_script()` did on this branch.
+
+## 2026-12-17
+
+### Added
+
+- `binary_output.convert_3d_fields()` takes `least_significant_digit`. The
+  values are rounded to this number of decimals before they are compressed,
+  which makes the NetCDF files of turbulent fields about 2 to 3 times smaller.
+  With 3 the largest error is 4.9e-4. The default `None` keeps all digits.
+
+### Changed
+
+- `preprocessing.create_run_4x_script()` is renamed to
+  `preprocessing.create_multi_run_script()` and runs any number of cases up to
+  `nodes * gpus_per_node` of the Alps setup in a single Slurm job, one case per
+  GPU, e.g. 20 cases on 5 nodes with 4 GPUs. The whole job counts as one job
+  towards the Slurm job limit. Before, it ran exactly 4 cases on one node.
+  - Each `srun` step is pinned to its node with `--nodelist`, so Slurm cannot
+    stack steps on one node and leave others idle.
+  - The phases of each case run one after another, independently of the other
+    cases. A failed phase skips the remaining phases of that case only, and
+    the job exits with a non-zero status if any case failed.
+  - Fewer cases than allocated GPUs log a warning; more cases raise a
+    `ValueError`.
+- `WindProcessing.create_2d_wind()` saves only `u` and `v` in `wind_2D.nc`, as
+  compressed float32, which makes the file about 5 times smaller. `speed` and
+  `direction` are derived from `u` and `v` when an existing file is loaded, so
+  the returned dataset is the same as before. Files that still contain `speed`
+  and `direction` are read unchanged.
 
 ## 2026-12-16
 
@@ -22,11 +56,12 @@
 
 ### Changed
 
-- `PreProcessing.validate()` and `create_run_4x_script()` always set `[master]
-  wallclocklimit` to the Slurm run time of the Alps setup, also when the INI
-  file has a value and for run times below 2 h. A warning is logged when the
-  limit is longer than the Slurm run time or not longer than the 10 minute
-  reserve of MicroHH.
+- `PreProcessing.validate()` and `preprocessing.create_run_4x_script()` always
+  set `[master] wallclocklimit` to the Slurm run time of the Alps setup. Before,
+  an existing value was kept, so the limit of a short test run stopped a longer
+  run of the same case early. A value set by hand is overwritten as well. For
+  Slurm run times shorter than 2 h the setting is removed and a warning is
+  logged.
 
 ## 2026-12-15
 
@@ -83,8 +118,70 @@
   found when its time is a whole number in units of `iotimeprec`. Before,
   `round()` rounded such a time down by one unit half of the time, and the
   dump was skipped.
+- A job script for a single case on a GPU node gives MicroHH the CPU cores of
+  its GPU: `srun` is called with `--cpus-per-task`. Before, Slurm bound the
+  model to one core, on which the statistics took 10 to 28 s per sample instead
+  of about 1 s and a time step up to 1.8 times as long (600 x 600 x 256 points).
+  This affects `PreProcessing.create_run_script()` and `create_run_4x_script()`
+  with one case.
+  - The number of cores is `cpus_per_task` of the Slurm setup if it is set,
+    otherwise `AlpsSetup.cpus_per_gpu`. The scripts for two to four cases take
+    it from there as well, instead of a fixed 72. This needs the `cscs` package
+    of 2026-12-15 or later.
+  - A setup without GPUs and without `cpus_per_task` gets the same script as
+    before.
+- `PostProcessing.calculate_mass_budget()` works for restarted runs: the budget
+  runs from `[time] starttime` and the prescribed mass is the mass emitted since
+  then. Before, it read tracer files from time 0 and counted emissions from
+  time 0, so a release leg failed. The netCDF reader selects times by value.
+
+## 2026-12-14
+
+### Added
+
+- `PreProcessing.validate()` checks the `.ini` file against the MicroHH version
+  of the executable. The version is the `git describe` string MicroHH compiles
+  into the executable, and the supported items are read from the MicroHH
+  source code at that commit, whatever branch is checked out.
+  - Items and groups that version does not read, values other than `0`, `1`,
+    `true` or `false` for true/false switches, and unsupported values of string
+    switches such as `swsource=3d` on an older build raise a `ValueError`
+    listing all of them.
+  - They only log a warning when the source code cannot be matched exactly:
+    for an executable built with uncommitted changes (`-dirty`), or when its
+    commit is not in the repository.
+  - The source tree is found from the executable path (for example
+    `microhh/build/microhh`). Set the new `microhh_source_path` argument of
+    `PreProcessing` for an executable stored elsewhere. Without a source tree
+    the check is skipped with a warning.
+  - The new `compatibility` module holds the parts:
+    `read_executable_version()`, `find_source_directory()`,
+    `read_ini_schema()` and `find_ini_problems()`.
 
 ## 2026-12-11
+
+### Added
+
+- `emissions.create_3d_emission()` and `PreProcessing.create_3d_emission()`
+  write the emission input of MicroHH's `[source] swsource=3d` for point
+  sources of passive tracers, as Gaussian blobs or single grid cells, built
+  with `microhhpy.chem.Emission_input`. Each source emits exactly its
+  strength, as the fields are normalised with the base-state density MicroHH
+  computes from the case's own initial profiles (`emissions.reference_density()`).
+  - Time-dependent strengths, for example from
+    `sources.create_strength_profiles(..., to_unit="kg/s")`, are written at the
+    multiples of `[source] loadtime` that MicroHH reads. A warning is logged
+    when MicroHH's interpolation between them changes the emitted mass by
+    more than 1%.
+  - Load times with identical strengths are hard links to one file, so an
+    on/off release needs only a few files on disk.
+  - The `PreProcessing` method writes the configured binary precision and
+    switches the `[source]` group of the `.ini` file to `swsource=3d`.
+- Source positions, extents and strengths of a 3D source case are written to
+  `{case.name}_source_3d.nc`. `sources.source_parameters()` returns them for
+  both Gaussian and 3D sources, so `PostProcessing.create_sources_dataset()`,
+  `calculate_mass_budget()`, `sources.get_source_strength()` and
+  `export.export_plume_column()` work for 3D source cases too.
 
 ### Changed
 
@@ -123,6 +220,15 @@
   scratch raises `FileExistsError` naming the differing paths. Before, it was
   skipped silently, so a stale or partly copied archive was kept. A store copy
   that matches is still skipped.
+- `wind.calculate_u_star()` works again with NumPy 2.4. Before, it always
+  raised `TypeError`, because `fsolve` passes the friction velocity as a
+  one-element array. `calculate_monin_obukhov_length()` returns infinity for
+  zero heat flux (neutral conditions) instead of dividing by zero.
+- `PreProcessing` checks for the emission files that MicroHH reads for
+  `[source] swsource=3d`: `me` and `te` with `swheat`, `me` and `qe` with
+  `swmoisture`. Before, `swheat` required `te` and `qe`.
+- The tutorial's `compare_ini` example and its "Georeference output" cell run
+  again. The latter defined no `lat`, `lon` or start date.
 
 ## 2026-12-03
 

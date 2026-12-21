@@ -141,20 +141,28 @@ def export_plume_column(
     )
     dataset = convert_microhh_timestep_to_date(dataset, start_timestamp)
 
-    timedep_location = case.config_bool("source", "swtimedep_location", False)
+    is_3d = sources.is_3d_source(case)
+    # 3D sources are fixed in space; their strengths are in their metadata file.
+    timedep_location = not is_3d and case.config_bool(
+        "source", "swtimedep_location", False
+    )
     if timedep_location:
         source_settings.update(
             _timedep_source_position(case, source_index, model_seconds)
         )
 
-    timedep = case.config_bool("source", "swtimedep_strength", False)
+    timedep = case.config_bool(
+        "source", "swtimedep" if is_3d else "swtimedep_strength", False
+    )
     rates = _emission_rates(case, model_seconds, source_index, timedep)
     dataset["emission_rate"] = (
         "time",
         rates,
         {"units": EMISSION_RATE_UNITS, "long_name": f"{gas_name} emission rate"},
     )
-    if timedep or timedep_location:
+    if is_3d:
+        source_files.append(sources.source_3d_file_path(case).name)
+    elif timedep or timedep_location:
         source_files.append(case.initial_conditions_file_path.name)
 
     if include_wind:
@@ -211,20 +219,23 @@ def _resolve_gas(tracer: str, gas: Optional[str]) -> str:
 def _source_settings(
     case: init.Case, tracer: str, source_index: int
 ) -> dict[str, float]:
-    """Return position and extent of the selected source from the ``.ini`` file.
+    """Return position and extent of the selected source.
 
+    The values come from :func:`sources.source_parameters`, i.e. the ``.ini``
+    file for Gaussian sources and the metadata file for 3D sources.
     ``source_x/y/z`` are the prescribed emission point ``source_x0/y0/z0`` in
     metres in the LES model frame, whose origin is the lower-left domain edge,
     i.e. the frame of the exported ``x``/``y`` cell centres. A time-dependent
-    location replaces them in :func:`_timedep_source_position`.
+    location replaces them in :func:`_timedep_source_position`. A 3D source on
+    a single grid cell has NaN sigmas and spans that cell.
 
     Raises:
         ValueError: If the source does not emit ``tracer`` alone, emits a
             volume mixing ratio, is a line source, or a ``[source]`` list has
             neither one value nor one value per source.
     """
-    config = case.config["source"]
-    sourcelist = [str(name) for name in np.atleast_1d(config["sourcelist"])]
+    parameters = sources.source_parameters(case)
+    sourcelist = [str(name) for name in parameters["sourcelist"].values]
     matching = [i for i, name in enumerate(sourcelist) if name == tracer]
     if source_index not in matching:
         raise ValueError(
@@ -237,33 +248,17 @@ def _source_settings(
             "mixes their plumes, but a PlumeColumn file holds one source."
         )
 
-    def value(key: str, default: Optional[float] = None) -> float:
-        # MicroHH broadcasts a single value to every source (source.cxx).
-        if key not in config and default is not None:
-            return default
-        values = np.atleast_1d(config[key])
-        if values.size == 1:
-            return float(values[0])
-        if values.size != len(sourcelist):
-            raise ValueError(
-                f"'[source] {key}' has {values.size} values but sourcelist has "
-                f"{len(sourcelist)} entries."
-            )
-        return float(values[source_index])
+    source = parameters.isel(source=source_index)
 
-    # MicroHH broadcasts a single value to every source (source.cxx).
-    swvmr = case.config_bool_list("source", "swvmr")
-    if len(swvmr) not in (1, len(sourcelist)):
-        raise ValueError(
-            f"'[source] swvmr' has {len(swvmr)} values but sourcelist has "
-            f"{len(sourcelist)} entries."
-        )
-    if swvmr[source_index if len(swvmr) > 1 else 0]:
+    def value(key: str) -> float:
+        return float(source[key].item())
+
+    if bool(source["swvmr"].item()):
         raise ValueError(
             f"Source {source_index} emits a volume mixing ratio (swvmr=1), so "
             f"'{tracer}_path' is not a mass column in {COLUMN_UNITS}."
         )
-    lines = {axis: value(f"line_{axis}", default=0.0) for axis in "xyz"}
+    lines = {axis: value(f"line_{axis}") for axis in "xyz"}
     if any(length != 0.0 for length in lines.values()):
         raise ValueError(
             f"Source {source_index} is a line source ({lines}); it has no single "
@@ -272,6 +267,15 @@ def _source_settings(
 
     sigma_x = value("sigma_x")
     sigma_y = value("sigma_y")
+    if np.isnan(sigma_x) or np.isnan(sigma_y):
+        # A 3D source on a single grid cell spans that cell.
+        diameter = max(
+            case.config["grid"]["xsize"] / case.config["grid"]["itot"],
+            case.config["grid"]["ysize"] / case.config["grid"]["jtot"],
+        )
+    else:
+        # 4-sigma rule, as in PostProcessing.create_sources_dataset.
+        diameter = 4.0 * max(sigma_x, sigma_y)
     return {
         "source_x": value("source_x0"),
         "source_y": value("source_y0"),
@@ -279,8 +283,7 @@ def _source_settings(
         "source_sigma_x": sigma_x,
         "source_sigma_y": sigma_y,
         "source_sigma_z": value("sigma_z"),
-        # 4-sigma rule, as in PostProcessing.create_sources_dataset.
-        "source_diameter": 4.0 * max(sigma_x, sigma_y),
+        "source_diameter": float(diameter),
     }
 
 

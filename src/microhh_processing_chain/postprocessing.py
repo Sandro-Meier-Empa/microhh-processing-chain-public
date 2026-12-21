@@ -765,7 +765,7 @@ class PostProcessing:
             data:
                 MicroHH dataset to which the attributes and units should be assigned.
         """
-        if self.case.config["source"]["swsource"] == "3d":
+        if src.is_3d_source(self.case):
             swvmr = False
         else:
             swvmr = all(self.case.config_bool_list("source", "swvmr"))
@@ -974,8 +974,8 @@ class PostProcessing:
         Returns:
             Dataset with source information.
         """
-        source_list = np.atleast_1d(self.case.config["source"]["sourcelist"])
-        nr_sources = len(source_list)
+        parameters = src.source_parameters(self.case)
+        nr_sources = parameters.sizes["source"]
 
         source_names = (
             source_names
@@ -984,31 +984,20 @@ class PostProcessing:
         )
         source_labels = source_labels or source_names
 
-        sigma_x = np.array(self.case.config["source"]["sigma_x"])
-        sigma_y = np.array(self.case.config["source"]["sigma_y"])
-        source_diameter = np.maximum(sigma_x, sigma_y) * 4  # 4 sigma rule
+        sigma = np.fmax(parameters["sigma_x"].values, parameters["sigma_y"].values)
+        # 4 sigma rule; a 3D source on a single grid cell spans that cell.
+        cell_size = max(
+            self.case.config["grid"]["xsize"] / self.case.config["grid"]["itot"],
+            self.case.config["grid"]["ysize"] / self.case.config["grid"]["jtot"],
+        )
+        source_diameter = np.where(np.isnan(sigma), cell_size, 4 * sigma)
 
         data = {
             "lon": (["source"], np.atleast_1d(np.array(lon, dtype=float))),
             "lat": (["source"], np.atleast_1d(np.array(lat, dtype=float))),
-            "source_x0": (
-                ["source"],
-                np.atleast_1d(
-                    np.array(self.case.config["source"]["source_x0"], dtype=float)
-                ),
-            ),
-            "source_y0": (
-                ["source"],
-                np.atleast_1d(
-                    np.array(self.case.config["source"]["source_y0"], dtype=float)
-                ),
-            ),
-            "source_z0": (
-                ["source"],
-                np.atleast_1d(
-                    np.array(self.case.config["source"]["source_z0"], dtype=float)
-                ),
-            ),
+            "source_x0": (["source"], parameters["source_x0"].values),
+            "source_y0": (["source"], parameters["source_y0"].values),
+            "source_z0": (["source"], parameters["source_z0"].values),
             "label": (
                 ["source"],
                 np.atleast_1d(np.array(source_labels, dtype=object)),
@@ -1265,14 +1254,25 @@ class PostProcessing:
     ) -> dict:
         """Calculate the mass budget of the modelled scalars.
 
+        The budget covers the run of the ``.ini`` file, from ``[time]
+        starttime`` to ``endtime`` in steps of ``savetime``. A restarted run,
+        like a release leg that starts with zero tracer fields, is compared
+        with the mass emitted since its start time.
+
         Args:
             read_method:
                 Method to read the modelled scalar fields. Choose 'binary' to read
-                the binary output files or 'netcdf' to read the netCDF output files.
+                the binary output files or 'netcdf' to read the netCDF output files
+                of :meth:`create_3d_output`.
+
+        Returns:
+            ``time`` [s] and, per scalar of ``[source] sourcelist``, the mass
+            emitted since the start time (``prescribed_<scalar>_mass``) and the
+            mass in the domain (``simulated_<scalar>_mass``) [kg].
         """
         stats = io.open_statistics(case=self.case)
-        rhoref = cast(xr.DataArray, stats["/default/rhoref"]).values
-        zh = cast(xr.DataArray, stats["/zh"]).values
+        rhoref = cast(xr.DataArray, stats["/default/rhoref"]).values.astype(float)
+        zh = cast(xr.DataArray, stats["/zh"]).values.astype(float)
         dz = zh[1:] - zh[:-1]
 
         itot = self.case.config["grid"]["itot"]
@@ -1286,13 +1286,26 @@ class PostProcessing:
         dy = ysize / jtot
 
         scalars = np.atleast_1d(self.case.config["source"]["sourcelist"])
-        strength = np.atleast_1d(self.case.config["source"]["strength"])
 
+        starttime = int(self.case.config["time"].get("starttime", 0))
         time_range = np.arange(
-            0,
+            starttime,
             int(self.case.config["time"]["endtime"] + 1),
             int(self.case.config["time"]["savetime"]),
         )
+        # mass per unit mixing ratio of every level [kg (kg kg-1)-1]
+        layer_mass = (rhoref * dz)[:, None, None] * dx * dy
+
+        def prescribed_mass(index: int, scalar: str) -> np.ndarray:
+            """Return the mass of ``scalar`` emitted since the start time [kg]."""
+            if src.is_3d_source(self.case):
+                # Several 3D sources can emit the same tracer.
+                emitting = src.source_parameters(self.case)["sourcelist"].values
+                masses = src.emitted_mass_3d(self.case, time_range)
+                masses = masses - src.emitted_mass_3d(self.case, np.array([starttime]))
+                return masses[emitting == scalar].sum(axis=0)
+            strength = np.atleast_1d(self.case.config["source"]["strength"])
+            return np.asarray(strength[index] * (time_range - starttime))
 
         def read_mass_from_binary(scalar: str, time_range: np.ndarray) -> list[float]:
             """Read scalar mass from MicroHH binary files for each output time."""
@@ -1301,21 +1314,17 @@ class PostProcessing:
             for time in time_range:
                 fld = np.fromfile(f"{self.case.directory}/{scalar}.{time:07d}", dtype)
                 fld = fld.reshape((ktot, jtot, itot))
-                mass = np.sum(rhoref[:, None, None] * fld * dx * dy * dz[:, None, None])
-                mass_array.append(float(mass))
+                mass_array.append(float(np.sum(layer_mass * fld, dtype=float)))
             return mass_array
 
         def read_mass_from_netcdf(scalar: str, time_range: np.ndarray) -> list[float]:
             """Read scalar mass from NetCDF output for each output time."""
-            ds = io.open_microhh_nc(self.case, variable=scalar)
-            # Assume variable name matches scalar, dimensions (time, z, y, x)
-            arr = ds[scalar].values
             mass_array = []
-            for i, _ in enumerate(time_range):
-                fld = arr[i]
-                mass = np.sum(rhoref[:, None, None] * fld * dx * dy * dz[:, None, None])
-                mass_array.append(float(mass))
-            ds.close()
+            with io.open_microhh_nc(self.case, variable=scalar) as ds:
+                # select by value: the file need not start at time 0
+                for time in time_range:
+                    fld = ds[scalar].sel(time=time).values
+                    mass_array.append(float(np.sum(layer_mass * fld, dtype=float)))
             return mass_array
 
         def get_dtype() -> np.dtype:
@@ -1333,9 +1342,7 @@ class PostProcessing:
             else:
                 raise ValueError("Unknown read_method: choose 'binary' or 'netcdf'")
 
-            mass_dict[f"prescribed_{scalar}_mass"] = np.asarray(
-                strength[i] * time_range
-            )
+            mass_dict[f"prescribed_{scalar}_mass"] = prescribed_mass(i, scalar)
             mass_dict[f"simulated_{scalar}_mass"] = simulated_scalar
 
         return mass_dict

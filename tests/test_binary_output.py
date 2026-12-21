@@ -238,6 +238,28 @@ def test_convert_3d_fields_precision(
         assert ds["z"].dtype == dtype
 
 
+def test_convert_3d_fields_least_significant_digit(tmp_path: Path) -> None:
+    _write_case(tmp_path)
+    rng = np.random.default_rng(1)
+    values = rng.normal(0.0, 3.0, KTOT * JTOT * ITOT)
+    for time in (0, 60):
+        values.tofile(tmp_path / f"th.{time:07d}")
+
+    binary_output.convert_3d_fields(
+        tmp_path, "test.ini", variables="th", least_significant_digit=3
+    )
+
+    with xr.open_dataset(tmp_path / "th.nc", decode_times=False) as ds:
+        stored = ds["th"].isel(time=0).values.ravel()
+        # xarray moves the attribute to the encoding.
+        assert ds["th"].encoding["least_significant_digit"] == 3
+        # Values are rounded to multiples of 2**-10, the first power of two
+        # that resolves 0.001.
+        np.testing.assert_array_equal(stored * 1024, np.round(stored * 1024))
+        assert np.abs(stored - values.astype(np.float32)).max() <= 0.5 / 1024
+        assert not np.array_equal(stored, values.astype(np.float32))
+
+
 def test_convert_3d_fields_rejects_unknown_precision(tmp_path: Path) -> None:
     _write_case(tmp_path)
 

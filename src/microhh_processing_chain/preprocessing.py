@@ -16,7 +16,7 @@ import pandas as pd
 import xarray as xr
 
 import microhh_processing_chain.initialisation as init
-from microhh_processing_chain import io, utils
+from microhh_processing_chain import compatibility, emissions, io, utils
 from microhh_processing_chain.case_input import ensure_binary_precision
 from microhh_processing_chain.enums import RunMode
 
@@ -55,7 +55,7 @@ def _is_switch_active(value: object) -> bool:
     return bool(value) and value != "0" and value != 0 and str(value).lower() != "false"
 
 
-def _ensure_wallclock_limit(
+def _sync_wallclock_limit(
     case: init.Case,
     alps_setup: cscs.AlpsSetup,
     wallclock_limit: Optional[float] = None,
@@ -64,10 +64,12 @@ def _ensure_wallclock_limit(
 
     MicroHH writes restart files and stops once less than 10 minutes of
     ``wallclocklimit`` [h] remain. Without the setting, a job that reaches the
-    Slurm time limit is killed without restart files.
+    Slurm time limit is killed without writing restart files at that point.
 
-    The limit is always written to the INI file, replacing any value in it:
-    the Slurm run time of ``alps_setup``, or ``wallclock_limit`` if given. A
+    The limit is always written to the INI file, replacing any value in it,
+    so that the limit of an earlier run of the same case does not stop a
+    longer one: the Slurm run time of ``alps_setup``, or ``wallclock_limit``
+    if given. The INI file is not rewritten if it already holds this value. A
     warning is logged when the limit is longer than the Slurm run time,
     because Slurm then kills the job before MicroHH writes restart files, or
     when it is not longer than the 10 minute reserve, because MicroHH then
@@ -80,6 +82,7 @@ def _ensure_wallclock_limit(
     """
     slurm_hours = pd.to_timedelta(alps_setup.run_time).total_seconds() / 3600.0
     limit_hours = slurm_hours if wallclock_limit is None else float(wallclock_limit)
+    old_limit = case.config.get("master", "wallclocklimit", None)
 
     if limit_hours > slurm_hours + _WALLCLOCK_TOLERANCE_HOURS:
         logger.warning(
@@ -100,12 +103,16 @@ def _ensure_wallclock_limit(
             _MICROHH_WALLCLOCK_MARGIN,
         )
 
+    if old_limit == limit_hours:
+        return
+
     case.modify_ini({"master": {"wallclocklimit": limit_hours}})
     logger.info(
-        "Setting 'wallclocklimit' of %s to %g h (Slurm run time %s).",
+        "Setting 'wallclocklimit' of %s to %g h (Slurm run time %s), before: %s.",
         case.full_name,
         limit_hours,
         alps_setup.run_time,
+        "not set" if old_limit is None else f"{old_limit} h",
     )
 
 
@@ -125,6 +132,16 @@ class PreProcessing:
             Path to the GPU job report executable. Only supported on GPU.
         binary_precision:
             Target precision for raw MicroHH binary files.
+        microhh_source_path:
+            Root of the MicroHH repository the executable was built from.
+            :meth:`validate` reads from it which ``.ini`` items the MicroHH
+            version of the executable supports. By default, the closest
+            parent directory of the executable that is a MicroHH source tree.
+
+    Raises:
+        ValueError: If `binary_precision` is not supported, the executable
+            cannot be found, or `microhh_source_path` is not a MicroHH source
+            tree.
     """
 
     def __init__(
@@ -134,6 +151,7 @@ class PreProcessing:
         microhh_executable_path: Union[str, Path],
         jobreport_path: Optional[Union[str, Path]] = None,
         binary_precision: Optional[type] = None,
+        microhh_source_path: Optional[Union[str, Path]] = None,
     ) -> None:
         self.case = case
         self.alps_setup = alps_setup
@@ -158,6 +176,7 @@ class PreProcessing:
             self.binary_precision = dtype
 
         self.microhh_executable_path = self._get_microhh_executable_path()
+        self.microhh_source_path = self._get_microhh_source_path(microhh_source_path)
         self._check_microhh_build_architecture()
         self._check_jobpreport_gpu()
 
@@ -181,6 +200,20 @@ class PreProcessing:
             )
 
         return mhh_files[0]
+
+    def _get_microhh_source_path(
+        self, microhh_source_path: Optional[Union[str, Path]]
+    ) -> Optional[Path]:
+        """Resolve the MicroHH source tree, by default from the executable path."""
+        if microhh_source_path is None:
+            return compatibility.find_source_directory(self.microhh_executable_path)
+
+        if not compatibility.is_source_directory(microhh_source_path):
+            raise ValueError(
+                f"'microhh_source_path' ({microhh_source_path}) is not the root of "
+                "a MicroHH source tree."
+            )
+        return Path(microhh_source_path)
 
     def _check_microhh_build_architecture(self) -> None:
         """Check if MicroHH executable matches the system architecture."""
@@ -262,6 +295,14 @@ class PreProcessing:
             Alps setup, so that MicroHH writes restart files and stops before
             the job is killed, or to the value given to
             :meth:`set_wallclock_limit`.
+
+            The INI file is checked against the MicroHH version of the
+            executable, read from the MicroHH source code at the commit the
+            executable was built from. Items that version does not read and
+            switch values it does not support raise a ``ValueError``. They
+            only log a warning if the source code cannot be matched exactly,
+            as for an executable built with uncommitted changes. The check is
+            skipped with a warning if no MicroHH source tree is found.
         """
         if restart_time is not None:
             self._check_restart_ini_updated(restart_time)
@@ -284,7 +325,7 @@ class PreProcessing:
             raise ValueError(f"'hours' must be positive, not {hours}.")
         self._wallclock_limit = hours
         if self._validated:
-            _ensure_wallclock_limit(self.case, self.alps_setup, hours)
+            _sync_wallclock_limit(self.case, self.alps_setup, hours)
 
     def stage_required_files(
         self,
@@ -582,6 +623,7 @@ class PreProcessing:
         commands = _get_microhh_run_commands(
             case_list=[self.case],
             mode=mode,
+            cpus_per_task_per_case=_cpus_per_case(self.alps_setup),
             jobreport_path=(
                 str(self.jobreport_path) if self.jobreport_path is not None else None
             ),
@@ -622,7 +664,8 @@ class PreProcessing:
         """
         self._check_ini_content()
         self._adjust_mpi_settings()
-        _ensure_wallclock_limit(self.case, self.alps_setup, self._wallclock_limit)
+        _sync_wallclock_limit(self.case, self.alps_setup, self._wallclock_limit)
+        self._check_ini_compatibility()
         self._check_grid_match()
         self._check_nodes_match()
         self._check_grid_order()
@@ -642,6 +685,54 @@ class PreProcessing:
         """Check if the .ini file is not empty."""
         if len(self.case.config.groups) == 0:
             raise ValueError(f"{self.case.name}.ini is empty.")
+
+    def _check_ini_compatibility(self) -> None:
+        """Check the .ini file against the MicroHH version of the executable.
+
+        MicroHH ignores items it does not read and aborts on unknown switch
+        values, so both are found here, before the job is submitted.
+
+        Raises:
+            ValueError: If the .ini file has items or switch values the MicroHH
+                version does not support, and the source code read is exactly
+                the one the executable was built from.
+        """
+        if self.microhh_source_path is None:
+            logger.warning(
+                "No MicroHH source tree found for %s. Skipping the check of "
+                "%s.ini against the MicroHH version. Set 'microhh_source_path' "
+                "to enable it.",
+                self.microhh_executable_path,
+                self.case.name,
+            )
+            return
+
+        version = compatibility.read_executable_version(self.microhh_executable_path)
+        schema = compatibility.read_ini_schema(self.microhh_source_path, version)
+        problems = compatibility.find_ini_problems(self.case.config, schema)
+        version_name = "of unknown version" if version is None else version
+
+        if len(problems) == 0:
+            logger.info(
+                "%s.ini is compatible with MicroHH %s (%s).",
+                self.case.name,
+                version_name,
+                schema.source,
+            )
+            return
+
+        message = (
+            f"{self.case.name}.ini is not compatible with MicroHH {version_name} "
+            f"({self.microhh_executable_path}), checked against the "
+            f"{schema.source}:\n" + "\n".join(f"  {problem}" for problem in problems)
+        )
+        if schema.exact:
+            raise ValueError(message)
+        logger.warning(
+            "%s\nThe source code may differ from the one the executable was "
+            "built from, so this is not raised as an error.",
+            message,
+        )
 
     def _adjust_mpi_settings(self) -> None:
         """Adjust MPI settings if MPI is disabled."""
@@ -992,8 +1083,18 @@ class PreProcessing:
         source_names = list(
             utils.object_to_list(self.case.config.get("source", "sourcelist", []))
         )
-        if _is_switch_active(self.case.config.get("source", "swheat", False)):
-            source_names.extend(("te", "qe"))
+        # source_3d.cxx reads the emitted mass flux "me" for both switches, the
+        # emission temperature "te" with swheat and humidity "qe" with swmoisture.
+        swheat = _is_switch_active(self.case.config.get("source", "swheat", False))
+        swmoisture = _is_switch_active(
+            self.case.config.get("source", "swmoisture", False)
+        )
+        if swheat or swmoisture:
+            source_names.append("me")
+        if swheat:
+            source_names.append("te")
+        if swmoisture:
+            source_names.append("qe")
         source_names = list(dict.fromkeys(source_names))
 
         if _is_switch_active(self.case.config.get("source", "swtimedep", False)):
@@ -1311,6 +1412,60 @@ class PreProcessing:
             else:
                 shutil.copy(file, target_file)
 
+    def create_3d_emission(
+        self,
+        tracers: Sequence[str],
+        x0: Sequence[float],
+        y0: Sequence[float],
+        z0: Sequence[float],
+        strengths: Union[xr.Dataset, Sequence[float]],
+        sigma_x: Optional[Sequence[float]] = None,
+        sigma_y: Optional[Sequence[float]] = None,
+        sigma_z: Optional[Sequence[float]] = None,
+        loadtime: Optional[int] = None,
+        overwrite: bool = False,
+    ) -> None:
+        """Write 3D emission fields of tracer point sources and switch to them.
+
+        Writes the fields in the configured binary precision with
+        :func:`emissions.create_3d_emission` and updates the ``[source]`` group
+        of the ``.ini`` file to ``swsource=3d``. Needs the ``case_input.nc``
+        file, as the emission is normalised with its base-state density.
+
+        Args:
+            tracers: Tracer emitted by each source, e.g. ``["ch4"]``.
+            x0: x-position of each source in the LES frame [m].
+            y0: y-position of each source in the LES frame [m].
+            z0: Height of each source [m].
+            strengths: Constant emission of each source [kg s-1], or a
+                dataset from :func:`sources.create_strength_profiles` with
+                ``to_unit="kg/s"``.
+            sigma_x: Standard deviation of each Gaussian blob in x [m]. Without
+                sigmas every source emits into a single grid cell.
+            sigma_y: Standard deviation of each Gaussian blob in y [m].
+            sigma_z: Standard deviation of each Gaussian blob in z [m].
+            loadtime: Interval between time-dependent emission fields [s].
+            overwrite: Replace existing emission files of the tracers.
+        """
+        dtype = (
+            np.float64 if self.binary_precision is None else self.binary_precision.type
+        )
+        settings = emissions.create_3d_emission(
+            self.case,
+            tracers=tracers,
+            x0=x0,
+            y0=y0,
+            z0=z0,
+            strengths=strengths,
+            sigma_x=sigma_x,
+            sigma_y=sigma_y,
+            sigma_z=sigma_z,
+            loadtime=loadtime,
+            dtype=dtype,
+            overwrite=overwrite,
+        )
+        self.case.modify_ini(settings)
+
     def get_restart_str(self, endtime: int) -> str:
         """Get endtime string used for restart files."""
         return _restart_time_str(self.case, endtime)
@@ -1429,11 +1584,31 @@ def write_zero_restart_fields(
     return written
 
 
+def _cpus_per_case(alps_setup: cscs.AlpsSetup) -> Optional[int]:
+    """Return the number of CPU cores each case runs on.
+
+    MicroHH computes the statistics, and part of a time step of a GPU run, on
+    the CPU with OpenMP threads. Slurm binds a job step to one core unless
+    ``srun`` is given ``--cpus-per-task``.
+
+    Args:
+        alps_setup: Slurm setup of the job.
+
+    Returns:
+        ``cpus_per_task`` of the setup if it is set, otherwise the cores Slurm
+        allocates with each GPU. ``None`` for a setup that defines neither, for
+        which ``srun`` gets no ``--cpus-per-task``.
+    """
+    if alps_setup.cpus_per_task is not None:
+        return alps_setup.cpus_per_task
+    return alps_setup.cpus_per_gpu
+
+
 def _get_microhh_run_commands(
     case_list: list[init.Case],
     mode: Union[RunMode, str] = RunMode.RUN,
-    cpus_per_task_per_case: int = 72,
-    gpus_per_task_per_case: int = 1,
+    cpus_per_task_per_case: Optional[int] = None,
+    gpus_per_node: Optional[int] = None,
     jobreport_path: Optional[str] = None,
 ) -> list[str]:
     """Generate the shell commands to run MicroHH.
@@ -1443,13 +1618,20 @@ def _get_microhh_run_commands(
         mode: Run mode, determines which phases of MicroHH to execute.
             "run" (default) executes both "init" and "run" phases, while
             "rerun" and "restart" execute only the "run" phase.
-        cpus_per_task_per_case: CPUs per srun step (multi-GPU only).
-        gpus_per_task_per_case: GPUs per srun step (multi-GPU only).
-        jobreport_path: Optional wrapper prefix for the final phase
-            (multi-GPU only).
+        cpus_per_task_per_case: CPUs per srun step, see :func:`_cpus_per_case`.
+            Required for more than one case. For one case, ``None`` leaves
+            out ``--cpus-per-task``.
+        gpus_per_node: GPUs of each node of the job, one case per GPU.
+            Required for more than one case.
+        jobreport_path: Optional wrapper prefix for the final phase.
 
     Returns:
         list of shell command strings.
+
+    Raises:
+        ValueError: If `mode` is unknown, if `case_list` is empty, or if
+            `cpus_per_task_per_case` or `gpus_per_node` is missing for more
+            than one case.
     """
     case_list = list(case_list)
     mode_val = mode.value if isinstance(mode, RunMode) else str(mode).lower()
@@ -1461,31 +1643,39 @@ def _get_microhh_run_commands(
     else:
         raise ValueError("mode must be either 'run', 'rerun', or 'restart'")
 
+    if not case_list:
+        raise ValueError("Expected at least one case, but got none.")
+
     if len(case_list) == 1:
         return _get_single_run_command(
-            phases, case=case_list[0], jobreport_path=jobreport_path
+            phases,
+            case=case_list[0],
+            jobreport_path=jobreport_path,
+            cpus_per_task=cpus_per_task_per_case,
         )
 
-    elif len(case_list) > 1 and len(case_list) <= 4:
-        return _get_multi_run_commands(
-            phases,
-            case_list=case_list,
-            cpus_per_task_per_case=cpus_per_task_per_case,
-            gpus_per_task_per_case=gpus_per_task_per_case,
-            jobreport_path=jobreport_path,
-        )
-    else:
+    if cpus_per_task_per_case is None:
         raise ValueError(
-            f"Expected between 1 and 4 cases, but got {len(case_list)}. For a "
-            "multi-GPU run, please provide 4 cases to use compute resources "
-            "efficiently."
+            "cpus_per_task_per_case is required to run more than one case."
         )
+    if gpus_per_node is None:
+        raise ValueError("gpus_per_node is required to run more than one case.")
+    return _get_multi_run_commands(
+        phases,
+        case_list=case_list,
+        cpus_per_task_per_case=cpus_per_task_per_case,
+        gpus_per_node=gpus_per_node,
+        jobreport_path=jobreport_path,
+    )
 
 
 def _get_single_run_command(
-    phases: list[str], case: init.Case, jobreport_path: Optional[str] = None
+    phases: list[str],
+    case: init.Case,
+    jobreport_path: Optional[str] = None,
+    cpus_per_task: Optional[int] = None,
 ) -> list[str]:
-    """Generate srun commands for a single-case run, e.g. on a CPU node.
+    """Generate srun commands for a single-case run.
 
     Each srun step runs inside the case directory, because MicroHH opens
     ``{case.name}.ini`` and its input files relative to the working directory,
@@ -1496,12 +1686,18 @@ def _get_single_run_command(
         case: The case to run.
         jobreport_path: Optional jobreport wrapper for the run phase. Its
             report is printed into the job output after the run.
+        cpus_per_task: CPU cores of the srun step. ``None`` leaves out
+            ``--cpus-per-task``; Slurm then binds a step with one task to one
+            core.
 
     Returns:
         list of shell command strings.
     """
     commands = []
-    srun_prefix = f"srun --chdir={case.scratch_path}"
+    srun_prefix = "srun"
+    if cpus_per_task is not None:
+        srun_prefix += f" --cpus-per-task={cpus_per_task}"
+    srun_prefix += f" --chdir={case.scratch_path}"
     executable = f"{case.scratch_path}/microhh"
     last_phase_idx = len(phases) - 1
     for phase_idx, phase in enumerate(phases):
@@ -1521,86 +1717,98 @@ def _get_single_run_command(
 def _get_multi_run_commands(
     phases: list[str],
     case_list: list[init.Case],
-    cpus_per_task_per_case: int = 72,
-    gpus_per_task_per_case: int = 1,
+    cpus_per_task_per_case: int,
+    gpus_per_node: int,
     jobreport_path: Optional[str] = None,
 ) -> list[str]:
-    """Generate srun commands that launch up to 4 cases in parallel on a GPU node.
+    """Generate commands that run several cases in parallel, one per GPU.
+
+    Case ``i`` runs on GPU ``i % gpus_per_node`` of node ``i // gpus_per_node``
+    of the job. Each srun step is pinned to its node with ``--nodelist``,
+    because Slurm could otherwise place several steps on the same node and
+    leave other nodes idle. The phases of each case run one after another in a
+    background shell function, so a case does not wait for the other cases,
+    and a failed phase skips the remaining phases of that case only. The script
+    exits with a non-zero status if any case failed.
 
     Args:
         phases: list of MicroHH phases to execute (e.g. ["init", "run"]).
         case_list: Cases to run in parallel, one per GPU.
         cpus_per_task_per_case: CPUs per srun step.
-        gpus_per_task_per_case: GPUs per srun step.
+        gpus_per_node: GPUs of each node of the job.
         jobreport_path: Optional wrapper prefix for the final phase.
 
     Returns:
         list of shell command strings.
     """
-    if len(case_list) > 4:
-        raise ValueError(
-            f"Expected at most 4 cases for multi-GPU run, but got {len(case_list)}."
-        )
     case_name = _get_common_case_name(case_list)
     n_cases = len(case_list)
     executable = "./microhh"
 
-    commands = []
-
-    # Bash array with case directories
-    commands.append("# Define the cases to run")
-    commands.append("DIRS=(")
-    for case in case_list:
-        commands.append(f'    "{case.directory}"')
-    commands.append(")")
-    commands.append("")
+    commands = [
+        "# Nodes of the job; case i runs on node i / GPUS_PER_NODE",
+        'NODES=($(scontrol show hostnames "$SLURM_JOB_NODELIST"))',
+        f"GPUS_PER_NODE={gpus_per_node}",
+        "",
+        "# Define the cases to run",
+        "DIRS=(",
+    ]
+    commands.extend(f'    "{case.scratch_path}"' for case in case_list)
+    commands.extend(
+        [
+            ")",
+            "",
+            "# Run all phases of one case on one GPU",
+            "run_case() {",
+            "    local i=$1",
+            '    local dir="${DIRS[$i]}"',
+            '    local node="${NODES[$((i / GPUS_PER_NODE))]}"',
+            "    local step_args=(--exclusive --nodes=1 --ntasks=1"
+            ' --nodelist="$node"'
+            f" --cpus-per-task={cpus_per_task_per_case}"
+            ' --gres=gpu:1 --cpu-bind=none --chdir="$dir")',
+        ]
+    )
 
     last_phase_idx = len(phases) - 1
     for phase_idx, phase in enumerate(phases):
-        commands.append(f"# Launch '{phase}' phase")
-        commands.append("pids=()")
-        commands.append(f"for i in {{0..{n_cases - 1}}}; do")
-
-        srun_prefix = (
-            f"    srun --exclusive"
-            f" --ntasks=1"
-            f" --cpus-per-task={cpus_per_task_per_case}"
-            f" --gres=gpu:{gpus_per_task_per_case}"
-            f" --cpu-bind=none"
-            f" --chdir=${{DIRS[$i]}}"
-            f" --output=${{DIRS[$i]}}/{phase}_microhh_%j.out"
+        wrapper = (
+            f"{jobreport_path} -- "
+            if jobreport_path and phase_idx == last_phase_idx
+            else ""
         )
+        cmd = (
+            f'    srun "${{step_args[@]}}" --output="$dir/{phase}_microhh_%j.out"'
+            f" {wrapper}{executable} {phase} {case_name}"
+        )
+        if phase_idx != last_phase_idx:
+            cmd += " || return 1"
+        commands.append(cmd)
 
-        if jobreport_path and phase_idx == last_phase_idx:
-            srun_cmd = (
-                f"{srun_prefix} \\\n         {jobreport_path} -- "
-                f"{executable} {phase} {case_name} &"
-            )
-        else:
-            srun_cmd = f"{srun_prefix} \\\n         {executable} {phase} {case_name} &"
-
-        commands.append(srun_cmd)
-        commands.append("    pids+=($!)")
-        commands.append("done")
-        commands.append("")
-        # A bare `wait` always returns 0, so wait for each step by its PID to
-        # get its exit status. A failed case then fails the job, and a
-        # dependent job with `afterok` does not start.
-        commands.append(f"# Wait for all '{phase}' phases, stop if one failed")
-        commands.append("rc=0")
-        commands.append('for pid in "${pids[@]}"; do')
-        commands.append('    wait "$pid" || rc=1')
-        commands.append("done")
-        commands.append("if [ $rc -ne 0 ]; then")
-        commands.append(f"    echo \"A case failed in the '{phase}' phase.\" >&2")
-        commands.append("    exit 1")
-        commands.append("fi")
-        commands.append("")
+    commands.extend(
+        [
+            "}",
+            "",
+            "# Launch all cases in parallel",
+            "PIDS=()",
+            f"for i in {{0..{n_cases - 1}}}; do",
+            '    run_case "$i" &',
+            "    PIDS+=($!)",
+            "done",
+            "",
+            "# Wait for all cases and fail if any of them failed",
+            "status=0",
+            'for pid in "${PIDS[@]}"; do',
+            '    wait "$pid" || status=1',
+            "done",
+            "exit $status",
+        ]
+    )
 
     return commands
 
 
-def create_run_4x_script(
+def create_multi_run_script(
     cases: list[init.Case],
     alps_setup: cscs.AlpsSetup,
     scratch_path: Union[str, Path],
@@ -1610,14 +1818,35 @@ def create_run_4x_script(
     jobreport_path: Optional[str] = None,
     wallclock_limit: Optional[float] = None,
 ) -> cscs.SlurmJob:
-    """Create a SLURM script that runs prepared simulations on a GPU node.
+    """Create a SLURM script that runs prepared simulations on GPU nodes.
 
-    ``[master] wallclocklimit`` in the INI file of each case is set to the
-    Slurm run time of `alps_setup`, or to `wallclock_limit` [h] if given.
+    The job runs one case per GPU on ``alps_setup.nodes`` nodes with
+    ``alps_setup.gpus_per_node`` GPUs each, e.g. 20 cases on 5 nodes with 4
+    GPUs. The whole job counts as a single job towards the Slurm job limit.
+    All cases must share the same case name.
+
+    ``[master] wallclocklimit`` in the INI file of each case is set to the Slurm
+    run time of `alps_setup`, or to `wallclock_limit` [h] if given.
+
+    Args:
+        cases: Prepared cases to run.
+        alps_setup: Slurm setup of the job.
+        scratch_path: Working directory of the job, where the sbatch script is
+            written.
+        mode: Run mode passed to MicroHH, see :class:`RunMode`.
+        job_name: Name of the Slurm job. Defaults to
+            ``{mode}_microhh_{number of cases}x``.
+        overwrite: Whether to overwrite an existing sbatch script.
+        jobreport_path: Optional jobreport wrapper for the last phase.
+        wallclock_limit: ``[master] wallclocklimit`` [h] instead of the
+            Slurm run time.
+
+    Returns:
+        Job handle of the sbatch script.
 
     Raises:
-        ValueError: If `alps_setup` allocates no GPUs, or if the number of
-            allocated GPUs does not match the number of cases.
+        ValueError: If `alps_setup` allocates no GPUs, or if there are more
+            cases than allocated GPUs.
     """
     ncases = len(cases)
     run_mode = mode.value if isinstance(mode, RunMode) else str(mode).lower()
@@ -1626,28 +1855,32 @@ def create_run_4x_script(
     if alps_setup.gpus_per_node is None:
         raise ValueError(
             "alps_setup allocates no GPUs ('gpus_per_node' is not set), but "
-            f"create_run_4x_script runs {ncases} cases on a GPU node. Use a GPU "
-            "setup with 'gpus_per_node' set to the number of cases."
+            f"create_multi_run_script runs {ncases} cases on GPU nodes. Use a GPU "
+            "setup with 'gpus_per_node' set."
         )
 
-    if alps_setup.gpus_per_node != ncases:
+    ngpus = alps_setup.nodes * alps_setup.gpus_per_node
+    if ncases > ngpus:
         raise ValueError(
-            "The number of GPUs allocated in alps_setup "
-            f"({alps_setup.gpus_per_node}) must match the number of cases ({ncases})."
+            f"{ncases} cases exceed the {ngpus} GPUs allocated in alps_setup "
+            f"({alps_setup.nodes} nodes with {alps_setup.gpus_per_node} GPUs each)."
         )
-
-    if ncases != 4:
-        logger.warning("Expected 4 cases, but got %d.", len(cases))
+    if ncases < ngpus:
+        logger.warning(
+            "%d cases use only %d of the %d allocated GPUs.", ncases, ncases, ngpus
+        )
 
     # The shared setup can differ from the one each case was validated with.
     for case in cases:
-        _ensure_wallclock_limit(case, alps_setup, wallclock_limit)
+        _sync_wallclock_limit(case, alps_setup, wallclock_limit)
 
     master_job_file = Path(scratch_path, f"{run_mode}_microhh_{ncases}x.sbatch")
 
     commands = _get_microhh_run_commands(
         case_list=cases,
         mode=mode,
+        cpus_per_task_per_case=_cpus_per_case(alps_setup),
+        gpus_per_node=alps_setup.gpus_per_node,
         jobreport_path=jobreport_path,
     )
 
@@ -1758,6 +1991,6 @@ def interpolate_to_model_profile(
 
 __all__ = [
     "PreProcessing",
-    "create_run_4x_script",
+    "create_multi_run_script",
     "interpolate_to_model_profile",
 ]

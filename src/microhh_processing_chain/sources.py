@@ -1,6 +1,7 @@
 """Source-strength and plume-rise utilities for MicroHH cases."""
 
 import logging
+from pathlib import Path
 from typing import Optional, Union, cast
 
 import numpy as np
@@ -15,12 +16,122 @@ from microhh_processing_chain.enums import Stability
 logger = logging.getLogger(__name__)
 
 
+# Per-source settings of a Gaussian source, in the order of source_parameters.
+_GAUSSIAN_KEYS = (
+    "source_x0",
+    "source_y0",
+    "source_z0",
+    "sigma_x",
+    "sigma_y",
+    "sigma_z",
+)
+_LINE_KEYS = ("line_x", "line_y", "line_z")
+
+
+def is_3d_source(case: init.Case) -> bool:
+    """Return whether the case reads its emissions from 3D fields (``swsource=3d``)."""
+    return str(case.config.get("source", "swsource", "0")).lower() == "3d"
+
+
+def source_3d_file_path(case: init.Case) -> Path:
+    """Return the path of the 3D source metadata file of a case.
+
+    The file is written by :func:`emissions.create_3d_emission` and holds the
+    position, extent and strength of every source, which a ``swsource=3d``
+    ``.ini`` file does not contain.
+    """
+    return Path(case.directory, f"{case.name}_source_3d.nc")
+
+
+def _open_source_3d(case: init.Case) -> xr.Dataset:
+    """Load the 3D source metadata file of a case into memory."""
+    path = source_3d_file_path(case)
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"'{path}' does not exist. It is written by "
+            "emissions.create_3d_emission, and post-processing of a "
+            "'[source] swsource=3d' case needs it."
+        )
+    with xr.open_dataset(path) as ds:
+        return ds.load()
+
+
+def source_parameters(case: init.Case) -> xr.Dataset:
+    """Return the position and extent of every source of a case.
+
+    Gaussian sources are read from the ``[source]`` group, where MicroHH
+    broadcasts a single value to every source. 3D sources
+    (``swsource=3d``) are read from :func:`source_3d_file_path`; a source on a
+    single grid cell has a NaN ``sigma_*``.
+
+    Args:
+        case: :class:`init.Case` whose sources are described.
+
+    Returns:
+        Dataset along ``source`` with ``sourcelist`` (tracer name),
+        ``source_x0/y0/z0`` [m], ``sigma_x/y/z`` [m], ``line_x/y/z`` [m] and
+        ``swvmr``.
+
+    Raises:
+        ValueError: If a ``[source]`` list has neither one value nor one value
+            per source.
+    """
+    if is_3d_source(case):
+        meta = _open_source_3d(case)
+        nsources = meta.sizes["source"]
+        data = {
+            "sourcelist": ("source", meta["tracer"].values.astype(str)),
+            **{
+                key: ("source", meta[key].values.astype(float))
+                for key in _GAUSSIAN_KEYS
+            },
+            **{key: ("source", np.zeros(nsources)) for key in _LINE_KEYS},
+            "swvmr": ("source", np.zeros(nsources, dtype=bool)),
+        }
+        return xr.Dataset(data, coords={"source": np.arange(nsources)})
+
+    config = case.config["source"]
+    sourcelist = np.atleast_1d(config["sourcelist"]).astype(str)
+    nsources = sourcelist.size
+
+    def per_source(key: str, values: object) -> np.ndarray:
+        # MicroHH broadcasts a single value to every source (source.cxx).
+        array = np.atleast_1d(np.asarray(values))
+        if array.size == 1:
+            return np.repeat(array, nsources)
+        if array.size != nsources:
+            raise ValueError(
+                f"'[source] {key}' has {array.size} values but sourcelist has "
+                f"{nsources} entries."
+            )
+        return array
+
+    data = {
+        "sourcelist": ("source", sourcelist),
+        **{
+            key: ("source", per_source(key, config[key]).astype(float))
+            for key in _GAUSSIAN_KEYS
+        },
+        **{
+            key: ("source", per_source(key, config.get(key, 0.0)).astype(float))
+            for key in _LINE_KEYS
+        },
+        "swvmr": (
+            "source",
+            per_source("swvmr", case.config_bool_list("source", "swvmr")).astype(bool),
+        ),
+    }
+    return xr.Dataset(data, coords={"source": np.arange(nsources)})
+
+
 def get_source_strength(
     case: init.Case, to_unit: str, time_s: Optional[float] = None
 ) -> np.ndarray:
     """Get source strengths converted to desired units.
 
-    Works both for constant and time-dependent source strengths.
+    Works for constant and time-dependent Gaussian sources and for 3D sources
+    (``swsource=3d``). 3D source strengths are interpolated linearly in time
+    between the load times, as MicroHH does.
 
     Args:
         case: :class:`init.Case` object used to read source settings and initial
@@ -32,7 +143,9 @@ def get_source_strength(
     Returns:
         Source strengths in the desired unit.
     """
-    if case.config_bool("source", "swtimedep_strength", False):
+    if is_3d_source(case):
+        source_strength_arr = _get_3d_source_strength(case, time_s=time_s)
+    elif case.config_bool("source", "swtimedep_strength", False):
         source_strength_arr = _get_dynamic_source_strength(case, time_s=time_s)
     else:
         source_strength_arr = np.array(case.config["source"]["strength"])
@@ -54,6 +167,47 @@ def get_source_strength(
         source_strength_conv.append(s)
 
     return np.array(source_strength_conv)
+
+
+def _get_3d_source_strength(
+    case: init.Case, time_s: Optional[float] = None
+) -> np.ndarray:
+    """Return the 3D source strengths [kg s-1] at ``time_s``, or their maximum."""
+    meta = _open_source_3d(case)
+    strength = meta["strength"].transpose("source", "time_source").values
+    if time_s is None:
+        return strength.max(axis=1)
+    times = meta["time_source"].values.astype(float)
+    return np.array([np.interp(time_s, times, profile) for profile in strength])
+
+
+def emitted_mass_3d(case: init.Case, times: np.ndarray) -> np.ndarray:
+    """Return the mass each 3D source has emitted since model time zero.
+
+    MicroHH interpolates the emission linearly between the load times and
+    holds the first and last strength outside them, so the strength is
+    integrated exactly with the trapezoidal rule on the load times.
+
+    Args:
+        case: :class:`init.Case` with ``swsource=3d``.
+        times: Model times [s] at which to evaluate the emitted mass.
+
+    Returns:
+        Emitted mass [kg] with shape ``(source, time)``.
+    """
+    meta = _open_source_3d(case)
+    strength = meta["strength"].transpose("source", "time_source").values
+    load_times = meta["time_source"].values.astype(float)
+    times = np.asarray(times, dtype=float)
+
+    masses = np.zeros((strength.shape[0], times.size))
+    for t, time in enumerate(times):
+        nodes = np.union1d(
+            load_times[(load_times > 0) & (load_times < time)], [0, time]
+        )
+        for s, profile in enumerate(strength):
+            masses[s, t] = np.trapezoid(np.interp(nodes, load_times, profile), nodes)
+    return masses
 
 
 def _get_dynamic_source_strength(
@@ -116,8 +270,9 @@ def _get_dynamic_source_strength(
 
 def _get_emission_units(case: init.Case) -> tuple[np.ndarray, np.ndarray]:
     """Return source-strength units and gas masses from source settings."""
-    swvmr_list = np.asarray(case.config_bool_list("source", "swvmr"), dtype=bool)
-    sourcelist_list = case.config["source"]["sourcelist"]
+    parameters = source_parameters(case)
+    swvmr_list = parameters["swvmr"].values.astype(bool)
+    sourcelist_list = parameters["sourcelist"].values
 
     from_unit = np.where(swvmr_list, "kmol/s", "kg/s")
     gas_mass = np.where(swvmr_list, sourcelist_list, "")
