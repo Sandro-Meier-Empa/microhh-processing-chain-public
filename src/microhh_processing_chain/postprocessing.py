@@ -2,11 +2,13 @@
 
 import filecmp
 import logging
+import os
 import re
 import shlex
 import shutil
+import sys
 import zipfile
-from collections.abc import Hashable
+from collections.abc import Hashable, Sequence
 from pathlib import Path
 from typing import Literal, Optional, TypeVar, Union, cast
 
@@ -23,7 +25,7 @@ import microhh_processing_chain.initialisation as init
 import microhh_processing_chain.io as io
 import microhh_processing_chain.sources as src
 import microhh_processing_chain.thermodynamics as thermodynamics
-from microhh_processing_chain import binary_output, utils
+from microhh_processing_chain import binary_output
 from microhh_processing_chain.constants import GAS_MOLAR_MASS
 from microhh_processing_chain.enums import Precision
 
@@ -409,20 +411,23 @@ class PostProcessing:
 
     def create_3d_output(
         self,
-        variables: Union[str, list],
+        variables: Optional[Union[str, list]] = None,
         precision: Union[Precision, str] = Precision.SINGLE,
-        start_time: Optional[int] = None,
-        end_time: Optional[int] = None,
-        sample_time: Optional[int] = None,
+        start_time: Optional[float] = None,
+        end_time: Optional[float] = None,
+        sample_time: Optional[float] = None,
         nprocs: Optional[int] = None,
         overwrite: bool = False,
-    ) -> None:
+        output_directory: Optional[Union[str, Path]] = None,
+        append: bool = False,
+    ) -> list[Path]:
         """Create 3D netCDF files for the variables specified.
 
         Args:
             variables:
                 Modelled variables which should be processed.
-                E.g. ["u", "v", "w", "ch4", "qt", "th"]
+                E.g. ["u", "v", "w", "ch4", "qt", "th"]. Defaults to
+                ``[dump] dumplist`` of the .ini file.
             precision:
                 :class:`Precision` used for the created .nc file.
             start_time:
@@ -435,42 +440,59 @@ class PostProcessing:
                 Number of worker processes for parallel processing.
             overwrite:
                 Specify if existing .nc files should be overwritten.
-        """
-        variables = np.atleast_1d(variables).tolist()
+            output_directory:
+                Directory of the .nc files. Defaults to the case directory.
+            append:
+                Add the times later than the last time of an existing .nc file
+                to that file, e.g. after a restart.
 
-        if variables:
-            binary_output.convert_3d_fields(
-                directory=self.case.directory,
-                ini_file=f"{self.case.name}.ini",
-                variables=variables,
-                precision=precision,
-                start_time=start_time,
-                end_time=end_time,
-                sample_time=sample_time,
-                nprocs=1 if nprocs is None else nprocs,
-                overwrite=overwrite,
-            )
+        Returns:
+            .nc files that could not be written.
+        """
+        variables_list = (
+            None if variables is None else np.atleast_1d(variables).tolist()
+        )
+
+        if variables_list is not None and not variables_list:
+            return []
+
+        return binary_output.convert_3d_fields(
+            directory=self.case.directory,
+            ini_file=f"{self.case.name}.ini",
+            variables=variables_list,
+            precision=precision,
+            start_time=start_time,
+            end_time=end_time,
+            sample_time=sample_time,
+            nprocs=1 if nprocs is None else nprocs,
+            overwrite=overwrite,
+            output_directory=output_directory,
+            append=append,
+        )
 
     def create_2d_output(
         self,
-        variables: Union[str, list],
+        variables: Optional[Union[str, list]] = None,
         modes: Optional[list] = None,
         indexes: Optional[list] = None,
-        start_time: Optional[int] = None,
-        end_time: Optional[int] = None,
-        sample_time: Optional[int] = None,
+        start_time: Optional[float] = None,
+        end_time: Optional[float] = None,
+        sample_time: Optional[float] = None,
         precision: Union[Precision, str] = Precision.SINGLE,
         nprocs: Optional[int] = None,
         compression: bool = True,
         order: Optional[int] = None,
         overwrite: bool = False,
-    ) -> None:
+        output_directory: Optional[Union[str, Path]] = None,
+        append: bool = False,
+    ) -> list[Path]:
         """Create cross-section netCDF files for the variables specified.
 
         Args:
             variables:
                 Modelled variables which should be processed.
-                E.g. ["u", "v", "w", "ch4", "qt", "th"]
+                E.g. ["u", "v", "w", "ch4", "qt", "th"]. Defaults to
+                ``[cross] crosslist`` of the .ini file.
             modes:
                 Cross-section modes to process. Available options are "xy", "xz", "yz".
                 If not provided, modes are determined from the .ini file.
@@ -492,24 +514,38 @@ class PostProcessing:
                 Spatial order used to read the MicroHH grid.
             overwrite:
                 Specify if existing files should be overwritten.
+            output_directory:
+                Directory of the .nc files. Defaults to the case directory.
+            append:
+                Add the times later than the last time of an existing .nc file
+                to that file, e.g. after a restart.
+
+        Returns:
+            .nc files that could not be written.
         """
-        variables_list = np.atleast_1d(variables).tolist()
-        if variables_list:
-            binary_output.convert_cross_sections(
-                directory=self.case.directory,
-                ini_file=f"{self.case.name}.ini",
-                variables=variables_list,
-                modes=modes,
-                indexes=indexes,
-                precision=precision,
-                start_time=start_time,
-                end_time=end_time,
-                sample_time=sample_time,
-                nprocs=1 if nprocs is None else nprocs,
-                compression=compression,
-                order=order,
-                overwrite=overwrite,
-            )
+        variables_list = (
+            None if variables is None else np.atleast_1d(variables).tolist()
+        )
+        if variables_list is not None and not variables_list:
+            return []
+
+        return binary_output.convert_cross_sections(
+            directory=self.case.directory,
+            ini_file=f"{self.case.name}.ini",
+            variables=variables_list,
+            modes=modes,
+            indexes=indexes,
+            precision=precision,
+            start_time=start_time,
+            end_time=end_time,
+            sample_time=sample_time,
+            nprocs=1 if nprocs is None else nprocs,
+            compression=compression,
+            order=order,
+            overwrite=overwrite,
+            output_directory=output_directory,
+            append=append,
+        )
 
     def archive_case_on_store(
         self,
@@ -1660,176 +1696,249 @@ def _cdo_safe_encoding(
     return cleaned
 
 
-def create_2d_3d_output_script(
-    cases: list[init.Case],
+def submit_output_conversion(
+    cases: Union[init.Case, Sequence[init.Case]],
     alps_setup: cscs.AlpsSetup,
-    scratch_path: Union[str, Path],
-    py_file_path: Union[str, Path],
-    python_path: Union[str, Path],
-    vars_3d: Union[str, list[str]],
-    vars_2d: Union[str, list[str]],
-    sample_time: Optional[int] = None,
-    job_name: str = "create_2d_3d_output",
+    after: Optional[
+        Union[int, cscs.SlurmJob, Sequence[Union[int, cscs.SlurmJob]]]
+    ] = None,
+    dependency_type: str = "afterok",
+    vars_3d: Optional[Union[str, list[str]]] = None,
+    vars_2d: Optional[Union[str, list[str]]] = None,
+    start_time: Optional[float] = None,
+    end_time: Optional[float] = None,
+    sample_time_3d: Optional[float] = None,
+    sample_time_2d: Optional[float] = None,
+    restart: bool = False,
+    existing_output: Optional[Union[str, Path, Sequence[Union[str, Path]]]] = None,
     overwrite: bool = False,
+    nprocs: Optional[int] = None,
+    python_path: Union[str, Path] = sys.executable,
+    scratch_path: Optional[Union[str, Path]] = None,
+    job_name: str = "convert_output",
+    start_job: bool = True,
 ) -> cscs.SlurmJob:
-    """Create a SLURM script to create 2D and 3D output for cases in parallel.
+    """Write and submit a Slurm job that converts binary output to NetCDF.
 
-    The generated script launches one unbuffered Python process per case in the
-    background and waits for all cases to finish. Running Python with ``-u``
-    ensures that logging and print output from the 2D/3D conversion functions is
-    written to the SLURM ``.out`` file while the job is still running.
+    The job runs ``python -m microhh_processing_chain.convert_output`` for
+    every case at the same time, waits for all of them and fails if one of
+    them could not write a file. Without further arguments, every time of
+    every 3D dump (``[dump] dumplist``) and cross-section (``[cross]
+    crosslist``) of each case's .ini file is converted, from ``[time]
+    starttime`` to ``[time] endtime``.
+
+    Give the simulation job as ``after`` to start the conversion when the
+    simulation has finished. Slurm dependencies only work within one cluster,
+    so ``alps_setup`` must be on the cluster of the simulation; a dependency
+    on another cluster raises ``ValueError`` (see :meth:`cscs.SlurmJob.start`).
+    With the default ``afterok``, Slurm cancels the conversion job if the
+    simulation fails, including when it hits the Slurm time limit.
+
+    For a restart, set ``restart``: the times after the last time of the
+    existing NetCDF files are added to them. If the restart runs in the same
+    case directory, the start time in its .ini file is the restart time, so
+    the default times are the new ones. If it runs in a new case directory,
+    give the directories with the existing files as ``existing_output``. Times
+    that the existing files hold already keep the values of the first run.
 
     Args:
-        cases:
-            Cases to post-process. All cases are launched in parallel.
-        alps_setup:
-            Alps setup used to create the SLURM script header.
-        scratch_path:
-            Directory where the SLURM script and output file are written.
-        py_file_path:
-            Path to the Python script that creates the 2D and 3D output.
-        python_path:
-            Python executable to use.
-        vars_3d:
-            Variables to create 3D output for.
-        vars_2d:
-            Variables to create 2D output for.
-        sample_time:
-            Sampling interval passed to the processing script.
-        job_name:
-            Name of the SLURM job and script.
-        overwrite:
-            Overwrite an existing script.
+        cases: Cases to convert, one process each.
+        alps_setup: Alps setup of the job. Its ``cpus_per_task`` are split
+            over the cases.
+        after: Job ID, job handle, or several of them, that must finish
+            before the conversion starts. None starts it at once.
+        dependency_type: Slurm dependency type, e.g. ``afterok`` or
+            ``afterany``.
+        vars_3d: 3D variables. Defaults to ``[dump] dumplist`` of each case;
+            an empty list skips the 3D output.
+        vars_2d: Cross-section variables. Defaults to ``[cross] crosslist`` of
+            each case; an empty list skips the cross-sections.
+        start_time: First time to convert [s]. Defaults to ``[time]
+            starttime``.
+        end_time: Last time to convert [s]. Defaults to ``[time] endtime``.
+        sample_time_3d: Interval of the 3D output [s]. Defaults to ``[dump]
+            sampletime``.
+        sample_time_2d: Interval of the cross-sections [s]. Defaults to
+            ``[cross] sampletime``.
+        restart: Append to existing NetCDF files instead of skipping them.
+        existing_output: Directory with the existing NetCDF files, one per
+            case, for a restart in a new case directory. Defaults to the case
+            directories.
+        overwrite: Overwrite existing NetCDF files.
+        nprocs: Worker processes per case. Defaults to ``cpus_per_task`` of
+            ``alps_setup`` divided by the number of cases. Each worker holds
+            one 3D field in memory, unless fewer variables are converted.
+        python_path: Python executable with this package installed.
+        scratch_path: Directory of the batch script and its Slurm output.
+            Defaults to the case directory for one case and to the common
+            parent directory for several.
+        job_name: Name of the Slurm job and the batch script.
+        start_job: Submit the job.
 
     Returns:
-        Path to the created SLURM script.
+        Handle of the batch script, submitted if ``start_job`` is set.
+
+    Raises:
+        ValueError: If no case is given, if ``existing_output`` is given
+            without ``restart``, does not have one entry per case or lists a
+            directory twice, if both ``restart`` and ``overwrite`` are set,
+            or if a dependency is invalid.
     """
-    if not cases:
+    case_list = [cases] if isinstance(cases, init.Case) else list(cases)
+    # The job runs in scratch_path, so relative paths would not be found.
+    case_directories = [case.directory.absolute() for case in case_list]
+    if not case_list:
         raise ValueError("At least one case is required.")
+    if restart and overwrite:
+        raise ValueError("'restart' and 'overwrite' cannot both be set.")
 
-    # check if cpus_per_task in alps_setup has been set and is sufficient for
-    # the number of cases and variables
-    ncases = len(utils.object_to_list(cases))
-    nvars = len(utils.object_to_list(vars_3d))
-    ncpus_per_task = alps_setup.cpus_per_task
+    output_directories: list[Optional[Path]] = [None] * len(case_list)
+    if existing_output is not None:
+        if not restart:
+            raise ValueError("'existing_output' is only used with 'restart'.")
+        if isinstance(existing_output, (str, Path)):
+            existing_list = [Path(existing_output)]
+        else:
+            existing_list = [Path(directory) for directory in existing_output]
+        if len(existing_list) != len(case_list):
+            raise ValueError(
+                f"'existing_output' has {len(existing_list)} entries, but "
+                f"{len(case_list)} cases are given. Give one directory per case."
+            )
+        # Two processes appending to the same files would corrupt them.
+        if len({path.resolve() for path in existing_list}) != len(existing_list):
+            raise ValueError("'existing_output' lists a directory more than once.")
+        output_directories = [path.absolute() for path in existing_list]
 
-    if ncpus_per_task is not None and ncpus_per_task < ncases * nvars:
-        logger.warning(
-            "cpus_per_task in alps_setup is set to %d, but %d CPUs are required to "
-            "process all variables in parallel. cpus_per_task will be set to %d.",
-            ncpus_per_task,
-            ncases * nvars,
-            ncases * nvars,
-        )
-        alps_setup.cpus_per_task = ncases * nvars
-    if ncpus_per_task is None:
-        alps_setup.cpus_per_task = ncases * nvars
-        logger.info(
-            "cpus_per_task in alps_setup is not set. Setting it to %d.",
-            ncases * nvars,
-        )
+    ncases = len(case_list)
+    cpus_per_task = alps_setup.cpus_per_task
+    if nprocs is None:
+        nprocs = max(1, cpus_per_task // ncases) if cpus_per_task else 1
+    if nprocs < 1:
+        raise ValueError("'nprocs' must be at least 1.")
 
-    job_name_formatted = job_name.replace(" ", "_").replace("-", "_")
-    job_file = Path(scratch_path, f"{job_name_formatted}.sbatch")
+    if scratch_path is None:
+        if ncases == 1:
+            scratch_path = case_directories[0]
+        else:
+            scratch_path = os.path.commonpath(case_directories)
+    scratch_path = Path(scratch_path).absolute()
 
-    if job_file.exists() and not overwrite:
-        logger.info("Reading existing bash script %s", job_file)
-        return cscs.SlurmJob(job_file, ssh_connect=alps_setup.ssh_connect)
+    case_args = []
+    for case_directory, output_directory in zip(case_directories, output_directories):
+        args = ["--directory", str(case_directory)]
+        for flag, variables in (("--vars_3d", vars_3d), ("--vars_2d", vars_2d)):
+            if variables is not None:
+                variable_list = [str(var) for var in np.atleast_1d(variables)]
+                args += [flag, *(variable_list or ["none"])]
+        for flag, value in (
+            ("--start_time", start_time),
+            ("--end_time", end_time),
+            ("--sample_time_3d", sample_time_3d),
+            ("--sample_time_2d", sample_time_2d),
+        ):
+            if value is not None:
+                args += [flag, repr(float(value))]
+        args += ["--nprocs", str(nprocs)]
+        if restart:
+            args.append("--append")
+        if overwrite:
+            args.append("--overwrite")
+        if output_directory is not None:
+            args += ["--output_directory", str(output_directory)]
+        case_args.append(args)
 
-    commands = _get_2d_3d_output_commands(
-        cases=cases,
-        py_file_path=py_file_path,
+    commands = _get_output_conversion_commands(
+        case_args=case_args,
         python_path=python_path,
-        vars_3d=[str(var) for var in utils.object_to_list(vars_3d)],
-        vars_2d=[str(var) for var in utils.object_to_list(vars_2d)],
-        sample_time=sample_time,
+        threads=max(1, cpus_per_task // (ncases * nprocs)) if cpus_per_task else 1,
     )
 
+    job_name_formatted = job_name.replace(" ", "_").replace("-", "_")
     job = alps_setup.create_sbatch_script(
         commands=commands,
         job_name=job_name_formatted,
-        file_path=job_file,
+        file_path=Path(scratch_path, f"{job_name_formatted}.sbatch"),
         scratch_path=scratch_path,
     )
+
+    if start_job:
+        job_id = job.start(dependency=after, dependency_type=dependency_type)
+        logger.info("Submitted output conversion job %s (%s).", job_id, job.path)
+    elif after is not None:
+        logger.warning(
+            "The job is not submitted, so 'after' is not used. Submit it with "
+            "job.start(dependency=..., dependency_type=...)."
+        )
 
     return job
 
 
-def _get_2d_3d_output_commands(
-    cases: list[init.Case],
-    py_file_path: Union[str, Path],
-    python_path: Union[str, Path],
-    vars_3d: list[str],
-    vars_2d: list[str],
-    sample_time: Optional[int] = None,
+def _get_output_conversion_commands(
+    case_args: list[list[str]], python_path: Union[str, Path], threads: int
 ) -> list[str]:
+    """Return the shell commands that convert the output of several cases.
+
+    Args:
+        case_args: Arguments of ``convert_output`` for each case.
+        python_path: Python executable.
+        threads: Threads of the numerical libraries in each process.
+
+    Returns:
+        Shell commands that start one background process per case, wait for
+        all of them and exit with status 1 if one failed.
+    """
     commands = [
-        "# Define post-processing script and variables",
-        f"SCRIPT={shlex.quote(str(py_file_path))}",
         f"PY_PATH={shlex.quote(str(python_path))}",
-        "VARS_3D=(",
+        "",
+        "# Split the cores over the processes so that the thread pools of the",
+        "# numerical libraries do not oversubscribe the node.",
+        f"export OMP_NUM_THREADS={threads}",
+        "export OPENBLAS_NUM_THREADS=$OMP_NUM_THREADS",
+        "export MKL_NUM_THREADS=$OMP_NUM_THREADS",
+        "",
+        f"# Convert the output of {len(case_args)} case(s), one process per case",
+        "pids=()",
     ]
-
-    for var in vars_3d:
-        commands.append(f"    {shlex.quote(var)}")
+    for args in case_args:
+        parts = ['"$PY_PATH" -u -m microhh_processing_chain.convert_output']
+        index = 0
+        while index < len(args):
+            # Keep every option on one line with its values.
+            values = [args[index]]
+            index += 1
+            while index < len(args) and not args[index].startswith("--"):
+                values.append(args[index])
+                index += 1
+            parts.append(shlex.join(values))
+        commands.append(" \\\n    ".join(parts) + " &")
+        commands.append("pids+=($!)")
 
     commands.extend(
         [
-            ")",
-            "VARS_2D=(",
-        ]
-    )
-
-    for var in vars_2d:
-        commands.append(f"    {shlex.quote(var)}")
-
-    commands.extend(
-        [
-            ")",
             "",
-            "CASE_DIRS=(",
-        ]
-    )
-
-    for case in cases:
-        commands.append(f"    {shlex.quote(str(case.directory))}")
-
-    commands.extend(
-        [
-            ")",
-            "",
-            f"# Launch all {len(cases)} cases in the background",
-            'for CASE_DIR in "${CASE_DIRS[@]}"; do',
-            '    "$PY_PATH" -u "$SCRIPT" \\',
-            '        --directory "$CASE_DIR" \\',
-            '        --vars_3d "${VARS_3D[@]}" \\',
-            '        --vars_2d "${VARS_2D[@]}" \\',
-        ]
-    )
-
-    if sample_time is not None:
-        commands.append(f"        --sample_time {sample_time} &")
-    else:
-        commands[-1] = '        --vars_2d "${VARS_2D[@]}" &'
-
-    commands.extend(
-        [
+            "# Wait for all cases, propagating any failure",
+            "rc=0",
+            'for pid in "${pids[@]}"; do',
+            '    wait "$pid" || rc=1',
             "done",
             "",
-            "# Wait for all background jobs to finish",
-            "wait",
-            'echo "All cases completed."',
+            "if [ $rc -eq 0 ]; then",
+            '    echo "All cases completed."',
+            "else",
+            '    echo "One or more cases FAILED." >&2',
+            "fi",
+            "exit $rc",
         ]
     )
-
     return commands
 
 
 __all__ = [
     "PostProcessing",
     "add_gaussian_noise",
-    "create_2d_3d_output_script",
     "degrade_resolution",
     "format_data_for_cdo",
     "merge_restart_statistics",
+    "submit_output_conversion",
 ]

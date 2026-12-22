@@ -27,6 +27,26 @@ The repositories can be cloned with the `setup_repos.sh` script in `scripts/dev/
 
 **Note**: Make sure that your python environment is activated before running the script.
 
+## Converting the output to NetCDF
+
+`submit_output_conversion()` submits a Slurm job that converts the binary 3D fields
+and cross-sections of one or more cases as soon as the simulation has succeeded:
+
+```python
+from microhh_processing_chain.postprocessing import submit_output_conversion
+
+preprocessing.start_simulation()
+submit_output_conversion(case, alps_setup=cpu_setup, after=preprocessing.slurm_job)
+```
+
+Both jobs must run on the same cluster. By default, all variables and times of the
+`.ini` file are converted. After a restart, `restart=True` adds the new times to the
+existing NetCDF files. The conversion of one case can also be run directly:
+
+```bash
+python -m microhh_processing_chain.convert_output --directory <case directory>
+```
+
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for development notes, including how to

@@ -23,18 +23,22 @@
 
 Binary 3D field dumps (``<variable>.<time>``) and cross-sections
 (``<variable>.<mode>.<halflevel>.<index>.<time>``) are converted to one NetCDF
-file per variable, or per variable and cross-section mode.
+file per variable, or per variable and cross-section mode. With ``append``,
+the times of a restarted run that are later than the last time in an existing
+NetCDF file are added to that file.
 
 Adapted from ``python/microhh_tools.py``, ``python/cross_to_nc.py`` and
 ``python/3d_to_nc.py`` of MicroHH (https://github.com/microhh/microhh).
 """
 
 import logging
+import math
 import multiprocessing
 import platform
 import struct
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, TypeVar, Union
@@ -84,6 +88,13 @@ def field_dim_names(variable: str) -> tuple[str, str, str]:
     y = "yh" if variable == "v" else "y"
     z = "zh" if variable in HALF_LEVEL_VARIABLES else "z"
     return z, y, x
+
+
+def _switch_on(value: object) -> bool:
+    """Return whether a namelist switch is on; MicroHH accepts 1 and true."""
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true")
+    return value == 1
 
 
 class Grid:
@@ -179,7 +190,12 @@ class _NcFileWriter:
     """NetCDF file with one variable and its coordinate variables.
 
     A dimension given as an empty list is created unlimited and its coordinate
-    has to be filled by the caller. The ``time`` coordinate is never filled.
+    has to be set by the caller with :meth:`set_coordinate`. The ``time``
+    coordinate is never filled.
+
+    With ``append`` and an existing file, the file is opened for appending
+    instead. Its variable and coordinates must match the ones a new file would
+    get, and new times are written after the ``n_existing`` times it holds.
 
     Args:
         grid: Grid of the run, used to fill the coordinates.
@@ -193,6 +209,15 @@ class _NcFileWriter:
             keep, e.g. 3 for 0.001. The values are rounded before they are
             compressed, which makes the file about 2 to 3 times smaller for
             turbulent fields. None keeps all digits.
+        append: Open an existing file for appending.
+
+    Attributes:
+        appending: True if an existing file was opened for appending.
+        n_existing: Index after the last valid time in the file.
+        last_time: Last valid time in the file [s], or None.
+
+    Raises:
+        ValueError: If an existing file does not match when appending.
     """
 
     _ORDERED_DIMS = ("time", "z", "zh", "y", "yh", "x", "xh")
@@ -206,7 +231,20 @@ class _NcFileWriter:
         precision: Optional[Precision] = None,
         compression: bool = True,
         least_significant_digit: Optional[int] = None,
+        append: bool = False,
     ) -> None:
+        self.appending = append and Path(filename).is_file()
+        self.n_existing = 0
+        self.last_time: Optional[float] = None
+        if self.appending:
+            self.ncfile = netCDF4.Dataset(filename, "a")
+            try:
+                self._open_existing(grid, filename, varname, dimensions)
+            except Exception:
+                self.ncfile.close()
+                raise
+            return
+
         self.ncfile = netCDF4.Dataset(filename, "w", clobber=True)
         if precision is None:
             nc_type = f"f{grid.dtype.itemsize}"
@@ -234,6 +272,79 @@ class _NcFileWriter:
             zlib=compression,
             least_significant_digit=least_significant_digit,
         )
+
+    def _open_existing(
+        self,
+        grid: Grid,
+        filename: Union[str, Path],
+        varname: str,
+        dimensions: dict[str, Union[range, list[int]]],
+    ) -> None:
+        """Check an existing file against the expected layout and read its times."""
+        if varname not in self.ncfile.variables:
+            raise ValueError(f"{filename} has no variable {varname!r} to append to.")
+
+        self.var = self.ncfile.variables[varname]
+        ordered = tuple(d for d in self._ORDERED_DIMS if d in dimensions)
+        if tuple(self.var.dimensions) != ordered:
+            raise ValueError(
+                f"{varname} in {filename} has dimensions {self.var.dimensions}, "
+                f"but the binary output gives {ordered}."
+            )
+
+        self.dim = {key: self.ncfile.dimensions[key] for key in dimensions}
+        self.dimvar = {key: self.ncfile.variables[key] for key in dimensions}
+        for key, value in dimensions.items():
+            # The time and sliced coordinates are checked by their writers.
+            if key == "time" or len(value) == 0:
+                continue
+            self._check_coordinate(key, grid.dim[key][list(value)])
+
+        # A time is written after its data, so a masked time marks a slot whose
+        # write failed. New times overwrite such slots at the end of the file.
+        times = np.ma.masked_invalid(
+            np.ma.asarray(self.dimvar["time"][:], dtype=np.float64)
+        )
+        valid = np.flatnonzero(~np.ma.getmaskarray(times))
+        self.n_existing = int(valid[-1]) + 1 if valid.size else 0
+        self.last_time = float(times[valid].max()) if valid.size else None
+
+    def _check_coordinate(self, key: str, values: np.ndarray) -> None:
+        """Raise if the coordinate ``key`` in the file differs from ``values``."""
+        existing = np.ma.asarray(self.dimvar[key][:], dtype=np.float64)
+        if existing.shape != values.shape or not np.allclose(
+            existing.filled(np.nan), values, equal_nan=False
+        ):
+            raise ValueError(
+                f"Coordinate {key!r} of {self.ncfile.filepath()} does not match the "
+                f"binary output ({existing.size} values in the file, "
+                f"{values.size} in the output)."
+            )
+
+    def set_coordinate(self, key: str, values: np.ndarray) -> None:
+        """Fill a coordinate, or check it when appending to an existing file.
+
+        Args:
+            key: Dimension name.
+            values: Coordinate values [m].
+
+        Raises:
+            ValueError: If the coordinate of an existing file differs.
+        """
+        if self.appending:
+            self._check_coordinate(key, np.asarray(values, dtype=np.float64))
+        else:
+            self.dimvar[key][:] = values
+
+    def is_new(self, time: float, tolerance: float) -> bool:
+        """Return whether ``time`` [s] is later than the last time in the file.
+
+        Args:
+            time: Output time [s].
+            tolerance: Times within this distance of the last time count as
+                the same time [s].
+        """
+        return self.last_time is None or time > self.last_time + tolerance
 
     def sync(self) -> None:
         """Flush the file to disk."""
@@ -281,33 +392,37 @@ def get_cross_indices(
 
 
 def _run_workers(
-    worker: Callable[[tuple[list[str], _ConfigT]], None],
+    worker: Callable[[tuple[list[str], _ConfigT]], list[Path]],
     variables: list[str],
     config: _ConfigT,
     nprocs: int,
-) -> None:
+) -> list[Path]:
     """Distribute variables round-robin over worker processes.
 
     With one process the worker runs in the current process.
 
     Args:
-        worker: Module-level function called with ``(variables, config)``.
+        worker: Module-level function called with ``(variables, config)`` that
+            returns the output files it failed to write.
         variables: Variables to process.
         config: Picklable settings passed unchanged to every worker.
         nprocs: Maximum number of worker processes.
+
+    Returns:
+        Output files that failed, from all workers.
     """
     nprocs = max(1, min(nprocs, len(variables)))
     chunks = [(variables[i::nprocs], config) for i in range(nprocs)]
     if nprocs == 1:
-        worker(chunks[0])
-        return
+        return worker(chunks[0])
 
     # macOS defaults to "spawn", which re-imports the caller's main module.
     context = multiprocessing.get_context(
         "fork" if platform.system() == "Darwin" else None
     )
     with context.Pool(processes=nprocs) as pool:
-        pool.map(worker, chunks)
+        results = pool.map(worker, chunks)
+    return [path for failed in results for path in failed]
 
 
 # Cross-sections
@@ -331,27 +446,115 @@ class _CrossConfig:
     precision: Optional[Precision]
     compression: bool
     overwrite: bool
+    output_directory: Path
+    append: bool
+
+
+def _prepare_output_file(filename: Path, overwrite: bool, append: bool) -> bool:
+    """Return whether to write an output file, given that it may exist.
+
+    Args:
+        filename: NetCDF file to write.
+        overwrite: Replace an existing file.
+        append: Append to an existing file.
+
+    Returns:
+        False if an existing file is kept and must not be written.
+    """
+    if not filename.is_file():
+        if append:
+            logger.info("%s does not exist yet. Creating it.", filename)
+        return True
+    if overwrite:
+        logger.info("Overwriting %s", filename)
+        return True
+    if append:
+        logger.info("Appending to %s", filename)
+        return True
+    logger.info("%s already exists. Skipping...", filename)
+    return False
+
+
+@contextmanager
+def _open_output_file(
+    filename: Path,
+    grid: Grid,
+    varname: str,
+    dimensions: dict[str, Union[range, list[int]]],
+    precision: Optional[Precision],
+    compression: bool,
+    append: bool,
+    least_significant_digit: Optional[int] = None,
+) -> Iterator[_NcFileWriter]:
+    """Open an output file that only appears under its name once it is complete.
+
+    A new file is written under a temporary name and renamed at the end. If the
+    conversion fails, it is removed, so that a later run does not skip a partial
+    file, and an existing file that was to be overwritten is kept. An existing
+    file is appended to in place.
+
+    Args:
+        filename: NetCDF file to write.
+        grid: Grid of the run, used to fill the coordinates.
+        varname: Name of the variable.
+        dimensions: Indices to keep of every dimension.
+        precision: Precision of the data, or None for the one of the run.
+        compression: Enable zlib compression.
+        append: Append to ``filename`` if it exists.
+        least_significant_digit: Number of decimals to keep.
+
+    Yields:
+        Writer of the file.
+    """
+    appending = append and filename.is_file()
+    # The leading dot hides the file from the searches for binary output.
+    path = filename if appending else filename.with_name(f".{filename.name}.part")
+    try:
+        ncfile = _NcFileWriter(
+            grid,
+            path,
+            varname,
+            dimensions,
+            precision,
+            compression,
+            least_significant_digit,
+            append=appending,
+        )
+        try:
+            yield ncfile
+        finally:
+            ncfile.close()
+        if not appending:
+            path.replace(filename)
+    finally:
+        if not appending:
+            path.unlink(missing_ok=True)
+
+
+def _output_times(start_time: float, end_time: float, sample_time: float) -> np.ndarray:
+    """Return the output times [s] from ``start_time`` up to ``end_time``."""
+    # The small offset keeps an end time that is a multiple of the interval.
+    n_intervals = math.floor((end_time - start_time) / sample_time + 1e-6)
+    return start_time + sample_time * np.arange(n_intervals + 1)
 
 
 def _convert_cross_section(variable: str, mode: str, cfg: _CrossConfig) -> None:
     """Convert all times and indices of one variable and mode to NetCDF."""
     directory = cfg.directory
-    otime = round(cfg.start_time / 10**cfg.iotimeprec)
 
     # Surface fields are written as <variable>.xy.<halflevel>.<time> and only
-    # exist in xy mode.
-    at_surface = (directory / f"{variable}.xy.000.{otime:07d}").is_file()
+    # exist in xy mode. A restarted run in a new directory need not have a
+    # file at its start time, so any time is accepted.
+    at_surface = any(
+        len(path.name.split(".")) == 4
+        for path in directory.glob(f"{variable}.xy.000.*")
+    )
     if at_surface and mode != "xy":
         return
 
-    filename = directory / f"{variable}.{mode}.nc"
-    if filename.is_file():
-        if cfg.overwrite:
-            filename.unlink()
-            logger.info("Overwriting %s", filename)
-        else:
-            logger.info("%s already exists. Skipping...", filename)
-            return
+    filename = cfg.output_directory / f"{variable}.{mode}.nc"
+    if not _prepare_output_file(filename, cfg.overwrite, cfg.append):
+        return
 
     halflevel = "000"
     indexes: list[int] = [-1]
@@ -360,7 +563,7 @@ def _convert_cross_section(variable: str, mode: str, cfg: _CrossConfig) -> None:
             indexes, halflevel = get_cross_indices(variable, mode, directory)
         else:
             indexes = cfg.indexes
-            pattern = f"{variable}.{mode}.*.{indexes[0]:05d}.{otime:07d}"
+            pattern = f"{variable}.{mode}.*.{indexes[0]:05d}.*"
             files = list(directory.glob(pattern))
             if len(files) == 0:
                 raise FileNotFoundError(f"Cannot find any cross-section {pattern}")
@@ -378,60 +581,101 @@ def _convert_cross_section(variable: str, mode: str, cfg: _CrossConfig) -> None:
             dim[name] = range(sizes[name[0]])
             n *= sizes[name[0]]
 
-    ncfile = _NcFileWriter(
-        cfg.grid, filename, variable, dim, cfg.precision, cfg.compression
-    )
-    try:
+    with _open_output_file(
+        filename,
+        cfg.grid,
+        variable,
+        dim,
+        cfg.precision,
+        cfg.compression,
+        append=cfg.append,
+    ) as ncfile:
         for key, val in dim.items():
             if key != "time" and val == []:
-                ncfile.dimvar[key][:] = cfg.grid.dim[key][indexes]
+                ncfile.set_coordinate(key, cfg.grid.dim[key][indexes])
 
-        times = np.arange(
-            cfg.start_time, cfg.end_time + cfg.sample_time, cfg.sample_time
-        )
-        for t, time in enumerate(times):
+        tolerance = 0.5 * 10**cfg.iotimeprec
+        t = ncfile.n_existing
+        for time in _output_times(cfg.start_time, cfg.end_time, cfg.sample_time):
+            if not ncfile.is_new(time, tolerance):
+                continue
+
             otime = round(time / 10**cfg.iotimeprec)
-            for k, index in enumerate(indexes):
-                if at_surface:
-                    f_in = f"{variable}.{mode}.{halflevel}.{otime:07d}"
-                else:
-                    f_in = f"{variable}.{mode}.{halflevel}.{index:05d}.{otime:07d}"
-                try:
-                    fin = BinaryReader(cfg.grid, directory / f_in)
-                except FileNotFoundError as ex:
-                    logger.warning("%s", ex)
-                    break
-
-                logger.info(
-                    "Processing %8s, time=%7i, index=%4i", variable, otime, index
+            if at_surface:
+                files = [directory / f"{variable}.{mode}.{halflevel}.{otime:07d}"]
+            else:
+                files = [
+                    directory / f"{variable}.{mode}.{halflevel}.{index:05d}.{otime:07d}"
+                    for index in indexes
+                ]
+            missing = [file.name for file in files if not file.is_file()]
+            if missing:
+                logger.warning(
+                    "Skipping time=%7i of %s. Missing: %s",
+                    otime,
+                    variable,
+                    ", ".join(missing),
                 )
-                ncfile.dimvar["time"][t] = time
+                continue
 
+            for k, file in enumerate(files):
+                logger.info(
+                    "Processing %8s, time=%7i, index=%4i", variable, otime, indexes[k]
+                )
+                data = BinaryReader(cfg.grid, file).read(n)
                 if at_surface:
-                    ncfile.var[t, :, :] = fin.read(n)
+                    ncfile.var[t, :, :] = data
                 elif mode == "xy":
-                    ncfile.var[t, k, :, :] = fin.read(n)
+                    ncfile.var[t, k, :, :] = data
                 elif mode == "xz":
-                    ncfile.var[t, :, k, :] = fin.read(n)
+                    ncfile.var[t, :, k, :] = data
                 else:
-                    ncfile.var[t, :, :, k] = fin.read(n)
-    finally:
-        ncfile.close()
+                    ncfile.var[t, :, :, k] = data
+            # The time comes last, so a failed read leaves it masked and a later
+            # append writes this time again.
+            ncfile.dimvar["time"][t] = time
+            t += 1
+
+        if t == ncfile.n_existing:
+            if not ncfile.appending:
+                raise FileNotFoundError(
+                    f"No {mode} cross-sections of {variable} between "
+                    f"{cfg.start_time:g} s and {cfg.end_time:g} s"
+                )
+            logger.info("No new times of %s to append to %s.", variable, filename)
 
 
-def _cross_section_worker(args: tuple[list[str], _CrossConfig]) -> None:
-    """Convert a chunk of variables; failures are logged, not raised."""
+def _cross_section_worker(args: tuple[list[str], _CrossConfig]) -> list[Path]:
+    """Convert a chunk of variables; failures are logged and returned.
+
+    A mode without any cross-section of a variable is skipped if the variable
+    has cross-sections in another mode, because ``xy`` is added to the modes
+    for vertically integrated variables only. Without cross-sections in any
+    mode, all its files count as failed.
+    """
     variables, cfg = args
 
+    failed = []
     for variable in variables:
+        missing = []
         for mode in cfg.modes:
-            target = cfg.directory / f"{variable}.{mode}.nc"
+            target = cfg.output_directory / f"{variable}.{mode}.nc"
             try:
                 _convert_cross_section(variable, mode, cfg)
             except FileNotFoundError as ex:
-                logger.warning("Failed to create %s: %s", target, ex)
+                missing.append((target, ex))
             except Exception:
                 logger.exception("Failed to create %s", target)
+                failed.append(target)
+
+        if len(missing) < len(cfg.modes):
+            for target, ex in missing:
+                logger.info("Skipping %s: %s", target, ex)
+        else:
+            for target, ex in missing:
+                logger.warning("Failed to create %s: %s", target, ex)
+                failed.append(target)
+    return failed
 
 
 def convert_cross_sections(
@@ -448,17 +692,22 @@ def convert_cross_sections(
     compression: bool = True,
     nprocs: int = 1,
     overwrite: bool = False,
-) -> None:
+    output_directory: Optional[Union[str, Path]] = None,
+    append: bool = False,
+) -> list[Path]:
     """Convert binary cross-sections to one NetCDF file per variable and mode.
 
     Output files are named ``<variable>.<mode>.nc`` and written to
-    ``directory``. A variable that fails to convert is logged and skipped.
+    ``output_directory``. A time without all its files is left out with a
+    warning. A variable that fails to convert is logged and skipped, and leaves
+    no new or changed file unless it is appended to.
 
     Args:
         directory: Case directory with the namelist, grid and cross-section
             files.
         ini_file: Namelist ``.ini`` file, relative to ``directory``.
-        variables: Variables to convert. Defaults to ``[cross] crosslist``.
+        variables: Variables to convert. Defaults to ``[cross] crosslist``,
+            or none if ``[cross] swcross`` is off.
         modes: Cross-section modes (``"xy"``, ``"xz"``, ``"yz"``). Defaults
             to the modes in the ``[cross]`` group. ``xy`` is added for
             vertically integrated or averaged variables.
@@ -474,9 +723,30 @@ def convert_cross_sections(
         compression: Enable zlib compression.
         nprocs: Maximum number of worker processes.
         overwrite: Overwrite existing NetCDF files.
+        output_directory: Directory of the NetCDF files. Defaults to
+            ``directory``.
+        append: Add the times later than the last time of an existing NetCDF
+            file to that file, e.g. after a restart. Times up to the last one
+            are kept, also if the restart began earlier. The variable, the
+            coordinates and the cross-section indices must match. A missing
+            file is created.
+
+    Returns:
+        NetCDF files that could not be written.
+
+    Raises:
+        ValueError: If both ``append`` and ``overwrite`` are set.
     """
+    if append and overwrite:
+        raise ValueError("'append' and 'overwrite' cannot both be set.")
+
     directory = Path(directory)
     nl = Namelist(directory / ini_file)
+
+    # MicroHH writes no cross-sections unless [cross] swcross is set.
+    if variables is None and not _switch_on(nl.get("cross", "swcross", 0)):
+        logger.info("[cross] swcross is off in %s. No cross-sections.", ini_file)
+        return []
 
     itot = nl["grid"]["itot"]
     jtot = nl["grid"]["jtot"]
@@ -500,7 +770,7 @@ def convert_cross_sections(
         variables = nl["cross"]["crosslist"]
     variables_list = [str(v) for v in np.atleast_1d(variables or [])]
     if len(variables_list) == 0:
-        return
+        return []
 
     spatial_order = int(nl["grid"].get("swspatialorder", 2) if order is None else order)
 
@@ -521,8 +791,12 @@ def convert_cross_sections(
         precision=None if precision is None else Precision(precision),
         compression=compression,
         overwrite=overwrite,
+        output_directory=directory
+        if output_directory is None
+        else Path(output_directory),
+        append=append,
     )
-    _run_workers(_cross_section_worker, variables_list, cfg, nprocs)
+    return _run_workers(_cross_section_worker, variables_list, cfg, nprocs)
 
 
 # 3D fields
@@ -546,6 +820,8 @@ class _FieldConfig:
     perslice: bool
     compression: bool
     overwrite: bool
+    output_directory: Path
+    append: bool
     least_significant_digit: Optional[int] = None
 
 
@@ -564,34 +840,36 @@ def _available_dump_times(directory: Path) -> set[int]:
 
 def _write_field(
     ncfile: _NcFileWriter, variable: str, otime: int, tout: int, cfg: _FieldConfig
-) -> None:
-    """Write one dump of ``variable`` at output time ``otime`` to index ``tout``."""
+) -> bool:
+    """Write one dump of ``variable`` at output time ``otime`` to index ``tout``.
+
+    Returns:
+        False if the dump file does not exist.
+    """
     try:
         fin = BinaryReader(cfg.grid, cfg.directory / f"{variable}.{otime:07d}")
     except FileNotFoundError as ex:
         logger.warning("%s", ex)
-        return
+        return False
 
     logger.info("Processing %8s, time=%7i", variable, otime)
-    ncfile.dimvar["time"][tout] = otime * 10**cfg.iotimeprec
     n_horizontal = cfg.itot * cfg.jtot
     if cfg.perslice:
         for k in range(cfg.kmax):
             ncfile.var[tout, k, :, :] = fin.read(n_horizontal)
     else:
         ncfile.var[tout, :, :, :] = fin.read(n_horizontal * cfg.kmax)
+    # The time comes last, so a failed read leaves it masked and a later
+    # append writes this time again.
+    ncfile.dimvar["time"][tout] = otime * 10**cfg.iotimeprec
+    return True
 
 
 def _convert_field(variable: str, cfg: _FieldConfig) -> None:
     """Convert all dump times of one variable to ``<variable>.nc``."""
-    filename = cfg.directory / f"{variable}.nc"
-    if filename.is_file():
-        if cfg.overwrite:
-            filename.unlink()
-            logger.info("Overwriting %s", filename)
-        else:
-            logger.info("%s already exists. Skipping...", filename)
-            return
+    filename = cfg.output_directory / f"{variable}.nc"
+    if not _prepare_output_file(filename, cfg.overwrite, cfg.append):
+        return
 
     z, y, x = field_dim_names(variable)
     dim: dict[str, Union[range, list[int]]] = {
@@ -601,50 +879,59 @@ def _convert_field(variable: str, cfg: _FieldConfig) -> None:
         x: range(cfg.itot),
     }
 
-    ncfile = _NcFileWriter(
-        cfg.grid,
+    with _open_output_file(
         filename,
+        cfg.grid,
         variable,
         dim,
         cfg.precision,
         cfg.compression,
-        cfg.least_significant_digit,
-    )
-    try:
-        tout = 0
-        times = np.arange(
-            cfg.start_time, cfg.end_time + cfg.sample_time, cfg.sample_time
-        )
-        for t, time in enumerate(times):
+        append=cfg.append,
+        least_significant_digit=cfg.least_significant_digit,
+    ) as ncfile:
+        # Times already in an existing file, such as the restart time written
+        # by the first run, are not added again.
+        tolerance = 0.5 * 10**cfg.iotimeprec
+        tout = ncfile.n_existing
+        for time in _output_times(cfg.start_time, cfg.end_time, cfg.sample_time):
             otime = round(time / 10**cfg.iotimeprec)
-            if cfg.doubledump and t > 0:
-                # The extra dump is written one time step before the regular
+            otimes = [otime]
+            time_file = cfg.directory / f"time.{otime:07d}"
+            if cfg.doubledump and time_file.is_file():
+                # The extra dump lies one model time step before the regular
                 # one; time.<otime> holds the iteration time and step [ns].
-                time_file = cfg.directory / f"time.{otime:07d}"
                 timedata = struct.unpack("=QQi", time_file.read_bytes())
-                otime2 = round(
-                    (timedata[0] - timedata[1]) * 10 ** (-cfg.iotimeprec - 9) - 0.5
-                )
-                _write_field(ncfile, variable, otime2, tout, cfg)
-                tout += 1
+                extra_time = timedata[0] - timedata[1]
+                if extra_time >= 0:
+                    otimes.insert(
+                        0, math.floor(extra_time * 10 ** (-cfg.iotimeprec - 9))
+                    )
 
-            _write_field(ncfile, variable, otime, tout, cfg)
-            tout += 1
-    finally:
-        ncfile.close()
+            for dump_time in otimes:
+                if ncfile.is_new(dump_time * 10**cfg.iotimeprec, tolerance):
+                    tout += _write_field(ncfile, variable, dump_time, tout, cfg)
+
+        if tout == ncfile.n_existing:
+            if not ncfile.appending:
+                raise FileNotFoundError(f"No dump files of {variable} found")
+            logger.info("No new times of %s to append to %s.", variable, filename)
 
 
-def _field_worker(args: tuple[list[str], _FieldConfig]) -> None:
-    """Convert a chunk of variables; failures are logged, not raised."""
+def _field_worker(args: tuple[list[str], _FieldConfig]) -> list[Path]:
+    """Convert a chunk of variables; failures are logged and returned."""
     variables, cfg = args
+    failed = []
     for variable in variables:
-        target = cfg.directory / f"{variable}.nc"
+        target = cfg.output_directory / f"{variable}.nc"
         try:
             _convert_field(variable, cfg)
         except FileNotFoundError as ex:
             logger.warning("Failed to create %s: %s", target, ex)
+            failed.append(target)
         except Exception:
             logger.exception("Failed to create %s", target)
+            failed.append(target)
+    return failed
 
 
 def convert_3d_fields(
@@ -661,18 +948,23 @@ def convert_3d_fields(
     compression: bool = True,
     nprocs: int = 1,
     overwrite: bool = False,
+    output_directory: Optional[Union[str, Path]] = None,
+    append: bool = False,
     least_significant_digit: Optional[int] = None,
-) -> None:
+) -> list[Path]:
     """Convert binary 3D field dumps to one NetCDF file per variable.
 
-    Output files are named ``<variable>.nc`` and written to ``directory``. The
-    end time is cut back to the last time for which dump files exist. A
-    variable that fails to convert is logged and skipped.
+    Output files are named ``<variable>.nc`` and written to
+    ``output_directory``. The end time is cut back to the last time for which
+    dump files exist. An earlier time without a dump file is left out with a
+    warning. A variable that fails to convert is logged and skipped, and leaves
+    no new or changed file unless it is appended to.
 
     Args:
         directory: Case directory with the namelist, grid and dump files.
         ini_file: Namelist ``.ini`` file, relative to ``directory``.
-        variables: Variables to convert. Defaults to ``[dump] dumplist``.
+        variables: Variables to convert. Defaults to ``[dump] dumplist``,
+            or none if ``[dump] swdump`` is off.
         precision: Precision of the NetCDF files, or None for the precision
             of the run.
         start_time: First time to convert [s]. Defaults to
@@ -686,15 +978,35 @@ def convert_3d_fields(
         compression: Enable zlib compression.
         nprocs: Maximum number of worker processes.
         overwrite: Overwrite existing NetCDF files.
+        output_directory: Directory of the NetCDF files. Defaults to
+            ``directory``.
+        append: Add the times later than the last time of an existing NetCDF
+            file to that file, e.g. after a restart. Times up to the last one
+            are kept, also if the restart began earlier. The variable and the
+            coordinates must match. A missing file is created.
         least_significant_digit: Number of decimals to keep, e.g. 3 for
             0.001. The values are rounded before they are compressed, which
             makes the files about 2 to 3 times smaller for turbulent fields.
             The largest error is ``0.5 / 2**ceil(log2(10**digits))``, i.e.
             4.9e-4 for 3. None keeps all digits. Needs ``compression`` to
             save storage.
+
+    Returns:
+        NetCDF files that could not be written.
+
+    Raises:
+        ValueError: If both ``append`` and ``overwrite`` are set.
     """
+    if append and overwrite:
+        raise ValueError("'append' and 'overwrite' cannot both be set.")
+
     directory = Path(directory)
     nl = Namelist(directory / ini_file)
+
+    # MicroHH writes no 3D fields unless [dump] swdump is set.
+    if variables is None and not _switch_on(nl.get("dump", "swdump", 0)):
+        logger.info("[dump] swdump is off in %s. No 3D fields.", ini_file)
+        return []
 
     itot = nl["grid"]["itot"]
     jtot = nl["grid"]["jtot"]
@@ -705,22 +1017,25 @@ def convert_3d_fields(
     t_end = float(nl["time"]["endtime"] if end_time is None else end_time)
     t_sample = float(nl["dump"]["sampletime"] if sample_time is None else sample_time)
 
-    doubledump = nl.get("dump", default={}).get("swdoubledump", 0) == 1
+    doubledump = _switch_on(nl.get("dump", default={}).get("swdoubledump", 0))
     iotimeprec = nl.get("time", default={}).get("iotimeprec", 0.0)
 
     if variables is None:
         variables = nl["dump"]["dumplist"]
     variables_list = [str(v) for v in np.atleast_1d(variables or [])]
     if len(variables_list) == 0:
-        return
+        return []
 
     spatial_order = int(nl["grid"].get("swspatialorder", 2) if order is None else order)
 
     available_times = _available_dump_times(directory)
-    for time in np.arange(t_start, t_end, t_sample):
-        if round(time / 10**iotimeprec) not in available_times:
-            t_end = float(time - t_sample)
-            break
+    dump_times = [
+        time
+        for time in _output_times(t_start, t_end, t_sample)
+        if round(time / 10**iotimeprec) in available_times
+    ]
+    if dump_times:
+        t_end = float(dump_times[-1])
 
     grid = Grid(
         itot, jtot, ktot, order=spatial_order, filename=directory / "grid.0000000"
@@ -744,6 +1059,10 @@ def convert_3d_fields(
         perslice=perslice,
         compression=compression,
         overwrite=overwrite,
+        output_directory=directory
+        if output_directory is None
+        else Path(output_directory),
+        append=append,
         least_significant_digit=least_significant_digit,
     )
-    _run_workers(_field_worker, variables_list, cfg, nprocs)
+    return _run_workers(_field_worker, variables_list, cfg, nprocs)

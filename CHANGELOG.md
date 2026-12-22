@@ -34,6 +34,17 @@
 - `misc.propene_equivalent_weights()` with the OH rate constants
   `K_OH_CAMS_EAC4` and `K_OH_CAMS_GLOB`, and `CamsGlobInventoryPaths.hcho()` for
   the formaldehyde files.
+- `postprocessing.submit_output_conversion()` submits a Slurm job that converts the
+  binary output of one or more cases to NetCDF, one process per case. With `after`,
+  it starts when the simulation job has succeeded. By default, all variables and
+  times of the `.ini` file are converted. It fails if a file could not be written.
+  This needs the job dependencies of `cscs`: update `cscs`.
+- `python -m microhh_processing_chain.convert_output` converts the output of one
+  case and exits with status 1 if a file could not be written.
+- `convert_3d_fields()`, `convert_cross_sections()`,
+  `PostProcessing.create_3d_output()` and `create_2d_output()` take `append`, which
+  adds later times to existing NetCDF files after a restart, and
+  `output_directory`.
 
 ### Changed
 
@@ -48,6 +59,19 @@
   `raise_on_error=False` still does, with a warning. It uses the new
   `case_input.calc_tuv_photolysis()`, which runs TUV in a temporary directory, so
   that parallel runs do not mix up their files.
+- The four conversion functions above return the NetCDF files that could not be
+  written instead of `None`. A variable without any binary output counts as failed
+  and no longer leaves an empty file.
+- `variables` of `PostProcessing.create_3d_output()` and `create_2d_output()`
+  defaults to `[dump] dumplist` and `[cross] crosslist`. Without `variables`,
+  nothing is converted if `swdump` or `swcross` is off.
+
+### Removed
+
+- `postprocessing.create_2d_3d_output_script()`, `scripts/create_2d_3d_output.py`
+  and `scripts/run_post_proc_parallel.sbash`. Use `submit_output_conversion()`,
+  which converts the variables of the `.ini` file unless `vars_3d` and `vars_2d`
+  are given. The old job succeeded even if a case failed.
 
 ### Fixed
 
@@ -62,6 +86,17 @@
 - `PreProcessing.validate()` no longer adds `me`, `te` or `qe` to the `sourcelist`
   of a 3D source case with `swheat` or `swmoisture`. Before, the next change of
   the `.ini` file wrote them to it.
+- A failed conversion to NetCDF leaves no partial file, which the next conversion
+  skipped as if it were complete. With `overwrite`, an existing file is only
+  replaced once the new one is complete.
+- A missing 3D dump no longer drops all later dumps. Times without binary output are
+  left out with a warning, also for cross-sections.
+- The conversion to NetCDF includes no time after `end_time` if this is not a
+  multiple of the sampling interval.
+- `swdoubledump` written as `true` counts as on, and the extra dump is also found if
+  its time is a whole number in units of `iotimeprec`.
+- Surface cross-sections are converted if there is none at the start time, as after a
+  restart in a new directory.
 
 ## 2026-12-21
 
