@@ -14,7 +14,7 @@ This repository also relies on several local companion packages such as
 
 - [`cscs`](https://gitlab.empa.ch/abt503/general-tools/cscs)
 - [`ddeq`](https://gitlab.com/empa503/remote-sensing/ddeq)
-- [`LS2D`](https://github.com/LS2D/LS2D)
+- [`LS2D`](https://github.com/LS2D/LS2D), branch `develop_arco`, which adds ERA5 from Google ARCO
 - [`u-cat`](https://gitlab.com/empa503/general-tools/u-cat)
 - [`microhhpy`](https://github.com/microhh/microhhpy)
 

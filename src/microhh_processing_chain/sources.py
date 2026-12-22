@@ -307,33 +307,41 @@ def create_strength_profiles(
     start_times: list[str],
     end_times: list[str],
     strengths: list[float],
-    reference_start: pd.Timestamp,
-    reference_end: pd.Timestamp,
+    reference_start: Union[pd.Timestamp, str],
+    reference_end: Union[pd.Timestamp, str],
     from_unit: str,
     to_unit: str,
     gas_mass: Union[float, str],
     time_format: str = "%H:%M:%S",
     spacing: str = "1min",
+    timezone: str = "UTC",
 ) -> xr.Dataset:
     """Create strength profiles with 1-second ramp up/down for each time interval.
 
     Args:
-        start_times: Start times for each interval.
-        end_times: End times for each interval.
+        start_times: Start clock times for each interval, in ``timezone``.
+        end_times: End clock times for each interval, in ``timezone``.
         strengths: Source strength values for each interval.
-        reference_start: Start time of the output time series.
-        reference_end: End time of the output time series.
+        reference_start: Start time of the output time series, as timestamp or
+            ``"HH:MM:SS"`` string.
+        reference_end: End time of the output time series, like
+            ``reference_start``.
         from_unit: Unit of the input strengths.
         to_unit: Desired unit for the output strengths.
         gas_mass: Molecular mass or gas name for unit conversion.
         time_format: Format of the input start and end times.
         spacing: Time spacing for the output profile.
+        timezone: Time zone of ``start_times`` and ``end_times``: a name such as
+            ``"Europe/Berlin"``, which includes daylight saving time, or a fixed
+            offset such as ``"+01:00"``. The reference and output times are UTC.
 
     Returns:
         Dataset with source-by-time strength profiles.
 
     Raises:
-        ValueError: If the reference period or any interval is inverted.
+        ValueError: If the reference period or any interval is inverted, or if
+            a reference is a time string without date and ``timezone`` is not
+            UTC.
     """
     strength_values = np.array(strengths)
     strengths_converted = np.atleast_1d(
@@ -345,6 +353,15 @@ def create_strength_profiles(
         )
     )
 
+    # Without a date, the offset of the time zone from UTC is not known
+    if timezone != "UTC" and (
+        isinstance(reference_start, str) or isinstance(reference_end, str)
+    ):
+        raise ValueError(
+            f"timezone={timezone!r} needs 'reference_start' and 'reference_end' as "
+            "pd.Timestamp with a date."
+        )
+
     reference_start = _parse_reference(reference_start, "reference_start")
     reference_end = _parse_reference(reference_end, "reference_end")
 
@@ -352,6 +369,8 @@ def create_strength_profiles(
         raise ValueError("reference_end must be after reference_start")
 
     time_range = pd.date_range(start=reference_start, end=reference_end, freq=spacing)
+
+    time_of_day = np.array([ts.time() for ts in time_range.tz_convert(timezone)])
 
     results = []
 
@@ -365,7 +384,6 @@ def create_strength_profiles(
         if start_t > end_t:
             raise ValueError("end_time must be after start_time")
 
-        time_of_day = np.array([ts.time() for ts in time_range])
         mask = (time_of_day >= start_t) & (time_of_day <= end_t)
 
         results.append(np.where(mask, strength, 0.0))

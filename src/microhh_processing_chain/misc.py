@@ -189,6 +189,97 @@ def calculate_sun_position(
     return sun_altaz
 
 
+def _as_weights(
+    species: Union[list[str], dict[str, float]],
+) -> dict[str, float]:
+    """Return `species` as a species-to-weight mapping (default weight 1.0)."""
+    if isinstance(species, dict):
+        return species
+    return dict.fromkeys(species, 1.0)
+
+
+# VOCs are lumped into the single species c3h6 of the MicroHH chemistry, which
+# reacts with the rate constants of propene. Each compound counts with its OH
+# reactivity relative to propene, so that the lumped species has the OH
+# reactivity of the mixture. The emissions (CAMS-GLOB) and the background
+# concentrations (CAMS EAC4) must use the same rate constants.
+#
+# MicroHH itself uses about 3.0e-11 cm3 molecule-1 s-1 for c3h6 + OH at 298 K and
+# 1 atm (rconst27 in chemistry_plume_kernels.h).
+
+#: OH rate constant of propene at 298 K [cm3 molecule-1 s-1].
+K_OH_PROPENE = 2.44e-11
+
+#: OH rate constants at 298 K [cm3 molecule-1 s-1] of the CAMS-GLOB VOC classes,
+#: from the ACTRIS data portal (https://data.eurochamp.org/data-access/kin/#/data).
+#: Not lumped: formaldehyde (own species), chlorinated-hydrocarbons, other-vocs,
+#: non-methane-vocs and vocs-all (sums), dimethyl-sulphide and tribromomethane.
+K_OH_CAMS_GLOB = {
+    "acetylene": 7.5e-13,
+    "alcohols": 8.78e-13,
+    "benzene": 1.2e-12,
+    "butanes": 2.38e-12,
+    "esters": 8.75e-13,
+    "ethane": 2.49e-13,
+    "ethene": 8.52e-12,
+    "ethers": 2.8e-12,
+    "hexanes": 4.97e-12,
+    "isoprene": 1.0e-10,
+    "monoterpenes": 5.3e-11,
+    "other-aldehydes": 1.5e-11,
+    "other-alkenes-alkynes": 3.1e-11,
+    "other-aromatics": 7e-12,
+    "pentanes": 3.76e-12,
+    "propane": 1.1e-12,
+    "propene": K_OH_PROPENE,
+    "toluene": 5.6e-12,
+    "total-acids": 1.87e-13,
+    "total-ketones": 1.87e-13,
+    "trimethylbenzenes": 3.3e-11,
+    "xylenes": 1.7e-11,
+}
+
+#: OH rate constants at 298 K [cm3 molecule-1 s-1] of the VOC species of CAMS
+#: EAC4, whose chemistry is the IFS version of CB05 (Flemming et al., 2015,
+#: doi:10.5194/gmd-8-975-2015, Tables A1 and A2 of the supplement; Huijnen et
+#: al., 2010, doi:10.5194/gmd-3-445-2010).
+#:
+#: Species that are also a CAMS-GLOB class use its value. PAR and OLE are lumped
+#: structure species: PAR is one paraffinic carbon atom [12 g mol-1] and OLE one
+#: olefinic carbon bond [24 g mol-1]. PAR has the rate constant of the mechanism.
+#: For OLE the sources disagree (the average of three expressions in Huijnen et
+#: al., 3.9e-11 at 298 K, against an expression in Flemming et al. that gives
+#: 6.7e-15), so it uses the value of the CAMS-GLOB class of the same compounds.
+#: Methanol and ethanol are separate species in EAC4, unlike the class
+#: "alcohols", and use the expressions of the mechanism, which are the IUPAC
+#: recommendations: 2.85e-12*exp(-345/T) and 3.0e-12*exp(20/T).
+K_OH_CAMS_EAC4 = {
+    "par": 8.1e-13,
+    "ole": K_OH_CAMS_GLOB["other-alkenes-alkynes"],
+    "c2h4": K_OH_CAMS_GLOB["ethene"],
+    "c3h6": K_OH_CAMS_GLOB["propene"],
+    "c3h8": K_OH_CAMS_GLOB["propane"],
+    "c5h8": K_OH_CAMS_GLOB["isoprene"],
+    "c10h16": K_OH_CAMS_GLOB["monoterpenes"],
+    "ch3oh": 9.0e-13,
+    "c2h5oh": 3.2e-12,
+}
+
+
+def propene_equivalent_weights(k_oh: dict[str, float]) -> dict[str, float]:
+    """Return the weights that lump VOCs into propene by their OH reactivity.
+
+    Args:
+        k_oh: OH rate constants at 298 K [cm3 molecule-1 s-1] by species.
+
+    Returns:
+        Moles of propene with the OH reactivity of one mole of each species. The
+        weights apply to moles: convert mass fluxes such as the CAMS-GLOB
+        emissions with the molar mass of each species first.
+    """
+    return {species: k / K_OH_PROPENE for species, k in k_oh.items()}
+
+
 class CamsGlobInventoryPaths:
     """Class to manage paths to CAMS global inventory NetCDF files for a specific year.
 
@@ -198,18 +289,18 @@ class CamsGlobInventoryPaths:
         The base path where the CAMS global inventory data is stored.
     year : int
         The year for which to retrieve the inventory files.
-    lumping_co2 : list of str, optional
-        List of CO2 species to lump together. Default is None, which uses a
-        predefined list.
-    lumping_co : list of str, optional
-        List of CO species to lump together. Default is None, which uses a
-        predefined list.
-    lumping_nox : list of str, optional
-        List of NOx species to lump together. Default is None, which uses a
-        predefined list.
-    lumping_vocs : list of str, optional
-        List of VOC species to lump together. Default is None, which uses a
-        predefined list.
+    lumping_co2 : list of str or dict[str, float], optional
+        List of CO2 species to lump together (weight 1.0 each) or dictionary
+        mapping species to weights. Default is None, which uses a predefined dictionary.
+    lumping_co : list of str or dict[str, float], optional
+        List of CO species to lump together (weight 1.0 each) or dictionary
+        mapping species to weights. Default is None, which uses a predefined dictionary.
+    lumping_nox : list of str or dict[str, float], optional
+        List of NOx species to lump together (weight 1.0 each) or dictionary
+        mapping species to weights. Default is None, which uses a predefined dictionary.
+    lumping_vocs : list of str or dict[str, float], optional
+        List of VOC species to lump together (weight 1.0 each) or dictionary
+        mapping species to weights. Default is None, which uses a predefined dictionary.
     source_cams_glob : list of str, optional
         List of source categories to include. Default is None, which uses a
         predefined list.
@@ -220,10 +311,10 @@ class CamsGlobInventoryPaths:
         self,
         data_path: Union[str, Path],
         year: int,
-        lumping_co2: Optional[list[str]] = None,
-        lumping_co: Optional[list[str]] = None,
-        lumping_nox: Optional[list[str]] = None,
-        lumping_vocs: Optional[list[str]] = None,
+        lumping_co2: Optional[Union[list[str], dict[str, float]]] = None,
+        lumping_co: Optional[Union[list[str], dict[str, float]]] = None,
+        lumping_nox: Optional[Union[list[str], dict[str, float]]] = None,
+        lumping_vocs: Optional[Union[list[str], dict[str, float]]] = None,
         source_cams_glob: Optional[list[str]] = None,
     ) -> None:
         self.path = Path(data_path) / str(year)
@@ -248,65 +339,35 @@ class CamsGlobInventoryPaths:
                 self.nc_files.extend(list(path_sector.rglob("*.nc")))
 
         self.lumping_co2 = (
-            [
-                "co2-excl-short",
-                "co2-short-cycle",
-                "carbon-dioxide",
-            ]
+            {
+                "co2-excl-short": 1.0,
+                "co2-short-cycle": 1.0,
+                "carbon-dioxide": 1.0,
+            }
             if lumping_co2 is None
-            else lumping_co2
+            else _as_weights(lumping_co2)
         )
 
         self.lumping_co = (
-            [
-                "carbon-monoxide",
-            ]
+            {
+                "carbon-monoxide": 1.0,
+            }
             if lumping_co is None
-            else lumping_co
+            else _as_weights(lumping_co)
         )
 
         self.lumping_nox = (
-            [
-                "nitrogen-oxides",
-            ]
+            {
+                "nitrogen-oxides": 1.0,
+            }
             if lumping_nox is None
-            else lumping_nox
+            else _as_weights(lumping_nox)
         )
 
         self.lumping_vocs = (
-            [
-                "acetylene",
-                "alcohols",
-                "benzene",
-                "butanes",
-                "chlorinated-hydrocarbons",
-                "esters",
-                "ethane",
-                "ethene",
-                "ethers",
-                "formaldehyde",
-                "hexanes",
-                "isoprene",
-                "monoterpenes",
-                "non-methane-vocs",
-                "other-aldehydes",
-                "other-alkenes-alkynes",
-                "other-aromatics",
-                "other-vocs",
-                "pentanes",
-                "propane",
-                "propene",
-                "toluene",
-                "total-acids",
-                "total-ketones",
-                "trimethylbenzenes",
-                "xylenes",
-                "dimethyl-sulphide",
-                "tribromomethane",
-                "vocs-all",
-            ]
+            propene_equivalent_weights(K_OH_CAMS_GLOB)
             if lumping_vocs is None
-            else lumping_vocs
+            else _as_weights(lumping_vocs)
         )
 
     def co2(self) -> list[Path]:
@@ -351,6 +412,14 @@ class CamsGlobInventoryPaths:
                 file.name.endswith(f"_{species}_{self.year}.nc")
                 for species in self.lumping_vocs
             )
+        ]
+
+    def hcho(self) -> list[Path]:
+        """Return a list of NetCDF files for formaldehyde, which is not lumped."""
+        return [
+            file
+            for file in self.nc_files
+            if file.name.endswith(f"_formaldehyde_{self.year}.nc")
         ]
 
 

@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+import netCDF4
 import numpy as np
 import pytest
 import xarray as xr
@@ -186,3 +187,32 @@ def test_read_3d_field_errors(tmp_path: Path) -> None:
         io.read_3d_field(case, "th", 60)
     with pytest.raises(EOFError):
         io.read_3d_field(case, "th", 0)
+
+
+@pytest.mark.parametrize("soil", [False, True])
+def test_open_initial_cond_with_soil_levels(tmp_path: Path, soil: bool) -> None:
+    # Regression: the "z" of the soil group clashed with the one of the root group.
+    case = init.Case("test", "soil")
+    case.directory = tmp_path
+    path = case.initial_conditions_file_path
+    with netCDF4.Dataset(path, "w") as ds:
+        ds.createDimension("z", 5)
+        ds.createVariable("z", "f8", ("z",))[:] = np.arange(5)
+        init_group = ds.createGroup("init")
+        init_group.createVariable("thl", "f8", ("z",))[:] = 300.0
+        if soil:
+            group = ds.createGroup("soil")
+            group.createDimension("z", 4)
+            group.createVariable("z", "f8", ("z",))[:] = np.arange(4)
+            group.createVariable("t_soil", "f8", ("z",))[:] = 280.0
+
+    tree = io.open_initial_cond(case)
+
+    np.testing.assert_array_equal(tree["/init/thl"].values, np.full(5, 300.0))
+    if soil:
+        assert tree["/soil/t_soil"].dims == ("z_soil",)
+        np.testing.assert_array_equal(tree["/soil/z_soil"].values, np.arange(4))
+    # The file can be written again once the tree is closed.
+    tree.close()
+    with netCDF4.Dataset(path, "a") as ds:
+        ds.title = "changed"

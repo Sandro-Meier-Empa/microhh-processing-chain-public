@@ -20,9 +20,45 @@
 - `PreProcessing.validate()` raises a `ValueError` if the `sourcelist` of 3D
   sources contains `me`, `te` or `qe`, which MicroHH reads with `swheat` and
   `swmoisture` instead.
+- `InitialBoundaryConditions.era5` also accepts the 3D dataset of
+  `ls2d.read_era5_arco()` (ERA5 from Google ARCO), and `era5` and `cams_eac4` a
+  column dataset that is already on the LES grid. This needs the `develop_arco`
+  branch of LS2D: rerun `scripts/dev/setup_repos.sh`.
+- `InitialBoundaryConditions` and `init_icbc()` take `n_av`, the number of grid
+  points (+/-) over which CAMS and ERA5 from Google ARCO are averaged.
+- `InitialBoundaryConditions.dedicated_co2_tracers` lists extra CO$_2$ tracers that
+  get zero nudging and inflow profiles.
+- `sources.create_strength_profiles()` takes `timezone` for schedules in local
+  time, e.g. `"Europe/Berlin"` (with daylight saving time) or `"+01:00"`. The
+  default is UTC, as before.
+- `misc.propene_equivalent_weights()` with the OH rate constants
+  `K_OH_CAMS_EAC4` and `K_OH_CAMS_GLOB`, and `CamsGlobInventoryPaths.hcho()` for
+  the formaldehyde files.
+
+### Changed
+
+- VOCs are lumped into the MicroHH species `c3h6` by their OH reactivity relative
+  to propene, in the CAMS EAC4 profiles and the CAMS-GLOB emissions. Before, every
+  VOC counted with weight 1. The weights apply to moles, not mass.
+  - `InitialBoundaryConditions.lumping_species` and the `lumping_*` attributes of
+    `CamsGlobInventoryPaths` are dictionaries of species to weights. The
+    `lumping_*` arguments still take lists, with weight 1 each.
+- `InitialBoundaryConditions.calc_photolysis_rates()` raises a `TuvError` if TUV
+  fails or rates are missing. Before, they were silently set to zero, which
+  `raise_on_error=False` still does, with a warning. It uses the new
+  `case_input.calc_tuv_photolysis()`, which runs TUV in a temporary directory, so
+  that parallel runs do not mix up their files.
 
 ### Fixed
 
+- `io.open_initial_cond()` works for cases with a land surface. Before, the soil
+  levels clashed with the atmospheric levels; they are now named `z_soil`.
+- Photolysis rates are correct for start and end dates that are not on a full
+  hour. Dates that are not on the 15 min grid of TUV raise a `ValueError`.
+- `CamsGlobInventoryPaths.vocs()` no longer returns the sums `non-methane-vocs`
+  and `vocs-all`, which counted the single VOCs again, nor formaldehyde, which is
+  a species of its own. `chlorinated-hydrocarbons`, `other-vocs`,
+  `dimethyl-sulphide` and `tribromomethane` have no weight and are left out too.
 - `PreProcessing.validate()` no longer adds `me`, `te` or `qe` to the `sourcelist`
   of a 3D source case with `swheat` or `swmoisture`. Before, the next change of
   the `.ini` file wrote them to it.
