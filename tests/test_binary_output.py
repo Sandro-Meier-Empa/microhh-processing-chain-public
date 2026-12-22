@@ -182,21 +182,86 @@ def test_convert_3d_fields(tmp_path: Path, nprocs: int) -> None:
             )
 
 
-def test_convert_3d_fields_perslice_and_kmax(tmp_path: Path) -> None:
-    _write_case(tmp_path)
-    values = np.arange(KTOT * JTOT * ITOT, dtype=np.float64)
-    for time in (0, 60):
-        values.tofile(tmp_path / f"th.{time:07d}")
-
-    binary_output.convert_3d_fields(
-        tmp_path, "test.ini", variables=["th"], perslice=True, kmax=1
+def _write_deep_case(directory: Path, ktot: int, endtime: int = 60) -> None:
+    """Write a case with ``ktot`` levels, more than one chunk of a 3D field."""
+    _write_case(directory, endtime=endtime)
+    ini = directory / "test.ini"
+    ini.write_text(ini.read_text().replace(f"ktot={KTOT}", f"ktot={ktot}"))
+    x, y = np.arange(ITOT) * 10.0, np.arange(JTOT) * 20.0
+    z = np.arange(ktot) * 5.0
+    np.concatenate([x + 5.0, x, y + 10.0, y, z + 2.5, z]).tofile(
+        directory / "grid.0000000"
     )
 
+
+@pytest.mark.parametrize("kmax", [None, 35, 1])
+def test_convert_3d_fields_in_slabs(tmp_path: Path, kmax: Optional[int]) -> None:
+    # Neither 40 nor 35 levels are a multiple of the chunk depth.
+    ktot = 40
+    _write_deep_case(tmp_path, ktot)
+    rng = np.random.default_rng(10)
+    fields = rng.random((2, ktot, JTOT, ITOT))
+    for values, time in zip(fields, (0, 60)):
+        values.tofile(tmp_path / f"th.{time:07d}")
+
+    failed = binary_output.convert_3d_fields(
+        tmp_path, "test.ini", variables="th", precision="double", kmax=kmax
+    )
+
+    assert failed == []
+    levels = ktot if kmax is None else kmax
     with xr.open_dataset(tmp_path / "th.nc", decode_times=False) as ds:
-        assert ds.sizes["z"] == 1
-        np.testing.assert_allclose(
-            ds["th"][0, 0], values[: JTOT * ITOT].reshape(JTOT, ITOT)
+        np.testing.assert_array_equal(ds["th"], fields[:, :levels])
+        depth = min(binary_output.FIELD_CHUNK_LEVELS, levels)
+        assert ds["th"].encoding["chunksizes"] == (1, depth, JTOT, ITOT)
+
+
+def test_append_to_file_with_other_chunks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ktot = 40
+    _write_deep_case(tmp_path, ktot)
+    rng = np.random.default_rng(11)
+    fields = rng.random((3, ktot, JTOT, ITOT))
+    for values, time in zip(fields, (0, 60, 120)):
+        values.tofile(tmp_path / f"th.{time:07d}")
+    with monkeypatch.context() as patch:
+        patch.setattr(binary_output, "FIELD_CHUNK_LEVELS", 7)
+        binary_output.convert_3d_fields(
+            tmp_path, "test.ini", variables="th", precision="double"
         )
+
+    _restart_case(tmp_path, starttime=60, endtime=120)
+    failed = binary_output.convert_3d_fields(
+        tmp_path, "test.ini", variables="th", precision="double", append=True
+    )
+
+    assert failed == []
+    with xr.open_dataset(tmp_path / "th.nc", decode_times=False) as ds:
+        assert ds["th"].encoding["chunksizes"] == (1, 7, JTOT, ITOT)
+        np.testing.assert_allclose(ds["time"], [0, 60, 120])
+        np.testing.assert_array_equal(ds["th"], fields)
+
+
+def test_more_variables_than_workers(tmp_path: Path) -> None:
+    _write_case(tmp_path)
+    variables = ("th", "qt", "co2", "ch4")
+    fields = _write_fields(tmp_path, variables, (0, 60), seed=12)
+
+    failed = binary_output.convert_3d_fields(
+        tmp_path,
+        "test.ini",
+        variables=["th", "no", "qt", "co2", "o3", "ch4"],
+        precision="double",
+        nprocs=2,
+    )
+
+    assert failed == [tmp_path / "no.nc", tmp_path / "o3.nc"]
+    for var in variables:
+        with xr.open_dataset(tmp_path / f"{var}.nc", decode_times=False) as ds:
+            np.testing.assert_allclose(
+                ds[var][1], fields[var, 60].reshape(KTOT, JTOT, ITOT)
+            )
 
 
 def test_conversion_does_not_change_working_directory(

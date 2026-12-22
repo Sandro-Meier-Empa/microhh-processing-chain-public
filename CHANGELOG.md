@@ -48,6 +48,12 @@
 
 ### Changed
 
+- `binary_output.convert_3d_fields()` reads and writes a 3D field in slabs of 32
+  levels instead of as a whole, so a worker needs much less memory. New files
+  have chunks of at most 32 levels and 256 x 256 cells. `perslice` is removed: it
+  saved memory too, but compressed every chunk many times.
+- With `nprocs`, the conversion hands out one variable at a time, so no worker
+  waits while another still has several variables to convert.
 - VOCs are lumped into the MicroHH species `c3h6` by their OH reactivity relative
   to propene, in the CAMS EAC4 profiles and the CAMS-GLOB emissions. Before, every
   VOC counted with weight 1. The weights apply to moles, not mass.

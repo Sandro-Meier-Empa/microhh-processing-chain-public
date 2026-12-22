@@ -59,6 +59,12 @@ CROSS_SLICED_DIM = {"xy": "z", "xz": "y", "yz": "x"}
 # 3D field variables located on the vertical half levels.
 HALF_LEVEL_VARIABLES = ("w", "lflx", "sflx")
 
+# Largest chunk of a 3D field in the NetCDF files, as levels and cells in y and x.
+# A field is read and written in slabs as deep as its chunks, so that a worker
+# never holds a whole field and no chunk is compressed twice.
+FIELD_CHUNK_LEVELS = 32
+FIELD_CHUNK_CELLS = 256
+
 _ConfigT = TypeVar("_ConfigT")
 
 
@@ -210,6 +216,9 @@ class _NcFileWriter:
             compressed, which makes the file about 2 to 3 times smaller for
             turbulent fields. None keeps all digits.
         append: Open an existing file for appending.
+        chunksizes: Chunk sizes of the data variable in the order of its
+            dimensions, or None for the default of the NetCDF library. An
+            existing file keeps its chunks.
 
     Attributes:
         appending: True if an existing file was opened for appending.
@@ -232,6 +241,7 @@ class _NcFileWriter:
         compression: bool = True,
         least_significant_digit: Optional[int] = None,
         append: bool = False,
+        chunksizes: Optional[tuple[int, ...]] = None,
     ) -> None:
         self.appending = append and Path(filename).is_file()
         self.n_existing = 0
@@ -270,6 +280,7 @@ class _NcFileWriter:
             nc_type,
             ordered,
             zlib=compression,
+            chunksizes=chunksizes,
             least_significant_digit=least_significant_digit,
         )
 
@@ -397,9 +408,10 @@ def _run_workers(
     config: _ConfigT,
     nprocs: int,
 ) -> list[Path]:
-    """Distribute variables round-robin over worker processes.
+    """Convert variables in parallel, one task per variable.
 
-    With one process the worker runs in the current process.
+    A worker process takes the next variable when it has finished one. With one
+    process the worker runs in the current process.
 
     Args:
         worker: Module-level function called with ``(variables, config)`` that
@@ -412,16 +424,16 @@ def _run_workers(
         Output files that failed, from all workers.
     """
     nprocs = max(1, min(nprocs, len(variables)))
-    chunks = [(variables[i::nprocs], config) for i in range(nprocs)]
     if nprocs == 1:
-        return worker(chunks[0])
+        return worker((variables, config))
 
     # macOS defaults to "spawn", which re-imports the caller's main module.
     context = multiprocessing.get_context(
         "fork" if platform.system() == "Darwin" else None
     )
     with context.Pool(processes=nprocs) as pool:
-        results = pool.map(worker, chunks)
+        tasks = [([variable], config) for variable in variables]
+        results = pool.map(worker, tasks, chunksize=1)
     return [path for failed in results for path in failed]
 
 
@@ -485,6 +497,7 @@ def _open_output_file(
     compression: bool,
     append: bool,
     least_significant_digit: Optional[int] = None,
+    chunksizes: Optional[tuple[int, ...]] = None,
 ) -> Iterator[_NcFileWriter]:
     """Open an output file that only appears under its name once it is complete.
 
@@ -502,6 +515,7 @@ def _open_output_file(
         compression: Enable zlib compression.
         append: Append to ``filename`` if it exists.
         least_significant_digit: Number of decimals to keep.
+        chunksizes: Chunk sizes of a new file, or None for the default.
 
     Yields:
         Writer of the file.
@@ -519,6 +533,7 @@ def _open_output_file(
             compression,
             least_significant_digit,
             append=appending,
+            chunksizes=chunksizes,
         )
         try:
             yield ncfile
@@ -721,7 +736,8 @@ def convert_cross_sections(
             ``[cross] sampletime``.
         order: Spatial order (2 or 4). Defaults to ``[grid] swspatialorder``.
         compression: Enable zlib compression.
-        nprocs: Maximum number of worker processes.
+        nprocs: Maximum number of worker processes. At most one per variable
+            is used.
         overwrite: Overwrite existing NetCDF files.
         output_directory: Directory of the NetCDF files. Defaults to
             ``directory``.
@@ -817,7 +833,6 @@ class _FieldConfig:
     doubledump: bool
     grid: Grid
     precision: Optional[Precision]
-    perslice: bool
     compression: bool
     overwrite: bool
     output_directory: Path
@@ -853,12 +868,13 @@ def _write_field(
         return False
 
     logger.info("Processing %8s, time=%7i", variable, otime)
-    n_horizontal = cfg.itot * cfg.jtot
-    if cfg.perslice:
-        for k in range(cfg.kmax):
-            ncfile.var[tout, k, :, :] = fin.read(n_horizontal)
-    else:
-        ncfile.var[tout, :, :, :] = fin.read(n_horizontal * cfg.kmax)
+    # A file from an earlier version that is appended to has other chunks.
+    chunks = ncfile.var.chunking()
+    depth = FIELD_CHUNK_LEVELS if chunks == "contiguous" else chunks[1]
+    for start in range(0, cfg.kmax, depth):
+        stop = min(start + depth, cfg.kmax)
+        slab = fin.read((stop - start) * cfg.jtot * cfg.itot)
+        ncfile.var[tout, start:stop, :, :] = slab.reshape(-1, cfg.jtot, cfg.itot)
     # The time comes last, so a failed read leaves it masked and a later
     # append writes this time again.
     ncfile.dimvar["time"][tout] = otime * 10**cfg.iotimeprec
@@ -888,6 +904,12 @@ def _convert_field(variable: str, cfg: _FieldConfig) -> None:
         cfg.compression,
         append=cfg.append,
         least_significant_digit=cfg.least_significant_digit,
+        chunksizes=(
+            1,
+            min(FIELD_CHUNK_LEVELS, cfg.kmax),
+            min(FIELD_CHUNK_CELLS, cfg.jtot),
+            min(FIELD_CHUNK_CELLS, cfg.itot),
+        ),
     ) as ncfile:
         # Times already in an existing file, such as the restart time written
         # by the first run, are not added again.
@@ -944,7 +966,6 @@ def convert_3d_fields(
     sample_time: Optional[float] = None,
     order: Optional[int] = None,
     kmax: Optional[int] = None,
-    perslice: bool = False,
     compression: bool = True,
     nprocs: int = 1,
     overwrite: bool = False,
@@ -974,9 +995,9 @@ def convert_3d_fields(
             ``[dump] sampletime``.
         order: Spatial order (2 or 4). Defaults to ``[grid] swspatialorder``.
         kmax: Only convert the lowest ``kmax`` levels.
-        perslice: Read and write one horizontal slice at a time to save memory.
         compression: Enable zlib compression.
-        nprocs: Maximum number of worker processes.
+        nprocs: Maximum number of worker processes. At most one per variable
+            is used.
         overwrite: Overwrite existing NetCDF files.
         output_directory: Directory of the NetCDF files. Defaults to
             ``directory``.
@@ -1056,7 +1077,6 @@ def convert_3d_fields(
         doubledump=doubledump,
         grid=grid,
         precision=None if precision is None else Precision(precision),
-        perslice=perslice,
         compression=compression,
         overwrite=overwrite,
         output_directory=directory

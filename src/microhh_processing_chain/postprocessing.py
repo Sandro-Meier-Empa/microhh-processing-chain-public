@@ -1766,8 +1766,10 @@ def submit_output_conversion(
             directories.
         overwrite: Overwrite existing NetCDF files.
         nprocs: Worker processes per case. Defaults to ``cpus_per_task`` of
-            ``alps_setup`` divided by the number of cases. Each worker holds
-            one 3D field in memory, unless fewer variables are converted.
+            ``alps_setup`` divided by the number of cases. A case uses at most
+            one worker per variable, so to fill a node, convert several cases
+            in one job. A worker reads a 3D field in slabs of 32 levels and
+            holds a few of these, whatever the number of levels.
         python_path: Python executable with this package installed.
         scratch_path: Directory of the batch script and its Slurm output.
             Defaults to the case directory for one case and to the common
