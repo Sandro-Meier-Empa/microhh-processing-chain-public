@@ -581,8 +581,6 @@ class Case:
         jtot = self.config["grid"]["jtot"]
         ktot = self.config["grid"]["ktot"]
 
-        xsize = self.config["grid"]["xsize"]
-        ysize = self.config["grid"]["ysize"]
         zsize = self.config["grid"]["zsize"]
 
         # get saccing info
@@ -600,8 +598,7 @@ class Case:
         benchmark["itot"] = itot
         benchmark["jtot"] = jtot
         benchmark["ktot"] = ktot
-        benchmark["dx"] = xsize / itot
-        benchmark["dy"] = ysize / jtot
+        benchmark["dx"], benchmark["dy"] = self.grid_spacing()
         benchmark["dz"] = zsize / ktot
 
         benchmark["simulated_time"] = str(simulated_time)
@@ -1094,6 +1091,14 @@ class Case:
                 logger.info("Copied %s to %s", file, case.directory)
             else:
                 logger.warning("File %s does not exist.", src)
+
+    def grid_spacing(self) -> tuple[float, float]:
+        """Return the horizontal grid spacing [m] in x and y."""
+        grid = self.config["grid"]
+        return (
+            float(grid["xsize"]) / int(grid["itot"]),
+            float(grid["ysize"]) / int(grid["jtot"]),
+        )
 
     def domain(self) -> Domain:
         """Creates a :class:`Domain` from the :class:`Case` ini file.
