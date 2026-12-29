@@ -2,17 +2,20 @@
 
 import concurrent.futures
 import re
+import time
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
 
 import numpy as np
 import pandas as pd
 
-from microhh_processing_chain import io
 from microhh_processing_chain.constants import PrintColor
+from microhh_processing_chain.enums import RunState
 
 if TYPE_CHECKING:
     from microhh_processing_chain.initialisation import Case
+
+_LOG_TAIL_BYTES = 4096
 
 
 def add_progress_to_df(df: pd.DataFrame) -> pd.DataFrame:
@@ -92,10 +95,7 @@ def _case_progress_percentage(case: "Case") -> float:
     ``outputiter`` steps, and falls back to the latest restart file while the
     ``.out`` file has no time step yet.
     """
-    try:
-        current, end = get_simulation_progress_from_out(case)
-    except (IndexError, KeyError, ValueError):
-        current, end = 0.0, 0
+    current, end = get_simulation_progress_from_out(case)
     if current == 0:
         current, end = get_simulation_progress_from_files(case)
     return float(current) / end * 100
@@ -148,16 +148,108 @@ def get_simulation_progress_from_files(case: "Case") -> tuple[int, int]:
 
 
 def get_simulation_progress_from_out(case: "Case") -> tuple[float, int]:
-    """Get current simulation progress from the MicroHH ``.out`` file."""
-    try:
-        mhh_out = io.open_microhh_out(case)
-        current_timestep = mhh_out["TIME"].iloc[-1]
-    except FileNotFoundError:
-        current_timestep = 0.0
+    """Get current simulation progress from the MicroHH ``.out`` file.
 
+    Args:
+        case: Case whose ``.out`` file is read.
+
+    Returns:
+        The model time [s] from :func:`get_model_time`, 0 if the log has no time
+        step yet, and the end time [s].
+    """
+    model_time = get_model_time(case)
+    current_timestep = 0.0 if model_time is None else model_time
     max_timestep = int(case.config["time"]["endtime"])
 
     return current_timestep, max_timestep
+
+
+def get_model_time(case: "Case") -> Optional[float]:
+    """Return the model time [s] of the last time step in the MicroHH log.
+
+    Only the end of the ``.out`` file is read, so the cost does not grow with
+    the length of the run. A line that MicroHH is still writing is ignored.
+
+    Args:
+        case: Case whose ``.out`` file is read.
+
+    Returns:
+        The model time [s], or None if there is no ``.out`` file or it holds no
+        time step yet.
+    """
+    path = case.out_file_path
+    if not path.exists():
+        return None
+
+    size = path.stat().st_size
+    tail = _LOG_TAIL_BYTES
+    while True:
+        start = max(0, size - tail)
+        with path.open("rb") as file:
+            file.seek(start)
+            lines = file.read(size - start).decode(errors="replace").split("\n")
+        # The first line is cut off unless the block starts at the start of the
+        # file; the last element is the text after the last line break.
+        complete = lines[(1 if start > 0 else 0) : -1]
+        for line in reversed(complete):
+            model_time = _time_of_log_line(line)
+            if model_time is not None:
+                return model_time
+        if start == 0:
+            return None
+        tail *= 4
+
+
+def _time_of_log_line(line: str) -> Optional[float]:
+    """Return the model time [s] of a time step line of the log, else None."""
+    columns = line.split()
+    if len(columns) < 2 or not columns[0].isdigit():
+        return None
+    try:
+        return float(columns[1])
+    except ValueError:
+        return None
+
+
+def get_run_state(case: "Case", quiet_time: float = 600.0) -> RunState:
+    """Return the state of a MicroHH run, judged from its log.
+
+    The state does not need a Slurm job id, so it also holds for cases that
+    share one job. It is read from the ``.out`` file alone:
+
+    - ``BUILT``: there is no ``.out`` file; the time loop has not started.
+    - ``FINISHED``: the log has reached ``[time] endtime``. The log gives the
+      time with 6 significant digits, and the end time is compared at this
+      precision.
+    - ``RUNNING``: the log was written within the last ``quiet_time``.
+    - ``STOPPED``: the log ends before the end time and has been quiet for
+      longer. This is a run that hit its wall clock limit, was cancelled or
+      failed.
+
+    A run that has just stopped counts as ``RUNNING`` until ``quiet_time`` has
+    passed. Choose ``quiet_time`` longer than the wall clock time between two
+    log lines (``[time] outputiter`` steps) and the time it takes to save a
+    restart.
+
+    Args:
+        case: Case to judge.
+        quiet_time: Time without a new log line after which a run counts as
+            stopped [s].
+
+    Returns:
+        The state of the run.
+    """
+    path = case.out_file_path
+    if not path.exists():
+        return RunState.BUILT
+
+    model_time = get_model_time(case)
+    end_time = float(f"{float(case.config['time']['endtime']):.6G}")
+    if model_time is not None and model_time >= end_time:
+        return RunState.FINISHED
+
+    age = time.time() - path.stat().st_mtime
+    return RunState.RUNNING if age < quiet_time else RunState.STOPPED
 
 
 def extract_job_id(case: "Case") -> int | None:
@@ -173,6 +265,8 @@ def extract_job_id(case: "Case") -> int | None:
 __all__ = [
     "add_progress_to_df",
     "extract_job_id",
+    "get_model_time",
+    "get_run_state",
     "get_simulation_progress_from_files",
     "get_simulation_progress_from_out",
     "print_simulation_progress",
