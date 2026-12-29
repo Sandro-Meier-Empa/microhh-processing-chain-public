@@ -16,9 +16,15 @@ import pandas as pd
 import xarray as xr
 
 import microhh_processing_chain.initialisation as init
-from microhh_processing_chain import compatibility, emissions, io, utils
+from microhh_processing_chain import (
+    compatibility,
+    emissions,
+    io,
+    monitoring,
+    utils,
+)
 from microhh_processing_chain.case_input import ensure_binary_precision
-from microhh_processing_chain.enums import RunMode
+from microhh_processing_chain.enums import RunMode, RunState
 
 logger = logging.getLogger(__name__)
 
@@ -215,7 +221,7 @@ class PreProcessing:
         self._check_jobpreport_gpu()
 
         self._validated = False
-        self._restart_time: Optional[int] = None
+        self._restart_time: Optional[float] = None
 
     def _get_microhh_executable_path(self) -> Path:
         """Resolve the MicroHH executable path from a file or containing directory."""
@@ -315,7 +321,7 @@ class PreProcessing:
 
     def validate(
         self,
-        restart_time: Optional[int] = None,
+        restart_time: Optional[float] = None,
         wallclock_limit: Optional[float] = None,
     ) -> None:
         """Validate the case configuration before preparing run files.
@@ -495,8 +501,10 @@ class PreProcessing:
         """Return the latest restart time [s] available in the case directory.
 
         MicroHH writes ``time.<time>`` before the fields, so a job killed while
-        saving leaves an incomplete restart. Times without a file of ``u``, ``v``,
-        ``w`` or a scalar of ``[fields] slist`` are skipped.
+        saving leaves an incomplete restart. A time counts only if ``u``, ``v``,
+        ``w`` and every prognostic scalar of the setup (the thermodynamic
+        scalars, ``sgstke`` of the Deardorff scheme and ``[fields] slist``) have
+        a file of the size of the grid, all in the same precision.
 
         Args:
             target: Latest restart time to consider [s]. By default, all restart
@@ -508,7 +516,6 @@ class PreProcessing:
         """
         directory = Path(self.case.directory)
         iotimeprec = self.case.config.get("time", "iotimeprec", 0) or 0
-        scalars = utils.object_to_list(self.case.config.get("fields", "slist", []))
 
         restart_times = []
         for path in directory.glob("time.*"):
@@ -519,17 +526,13 @@ class PreProcessing:
             time = round(int(timestr) * 10.0**iotimeprec, 9)
             if target is not None and time > target:
                 continue
-            missing = [
-                name
-                for name in ("u", "v", "w", *scalars)
-                if not (directory / f"{name}.{timestr}").is_file()
-            ]
-            if missing:
+            problem = self._find_restart_problem(timestr)
+            if problem is not None:
                 logger.warning(
-                    "Skipping the incomplete restart at %g s of %s: no file of %s.",
+                    "Skipping the incomplete restart at %g s of %s: %s.",
                     time,
                     self.case.full_name,
-                    ", ".join(missing),
+                    problem,
                 )
                 continue
             restart_times.append(time)
@@ -539,7 +542,96 @@ class PreProcessing:
             raise FileNotFoundError(f"No complete restart{limit} in {directory}.")
         return max(restart_times)
 
-    def _check_restart_ini_updated(self, restart_time: int) -> None:
+    def _find_restart_problem(self, timestr: str) -> Optional[str]:
+        """Describe what the restart fields of one time lack, or return None.
+
+        Args:
+            timestr: 7-digit time string of the restart files.
+
+        Returns:
+            The fields without a file, or the fields whose file does not have
+            the size of the grid in single or double precision. None if the
+            restart is complete.
+        """
+        directory = Path(self.case.directory)
+        scalars = sorted(self.case._prognostic_scalar_names())
+        files = {
+            name: directory / f"{name}.{timestr}" for name in ("u", "v", "w", *scalars)
+        }
+        missing = [name for name, path in files.items() if not path.is_file()]
+        if missing:
+            return f"no file of {', '.join(missing)}"
+
+        grid = self.case.config["grid"]
+        cells = int(grid["itot"]) * int(grid["jtot"]) * int(grid["ktot"])
+        sizes = {name: path.stat().st_size for name, path in files.items()}
+        # A job killed while saving leaves a short file.
+        wrong = [
+            name for name, size in sizes.items() if size not in (4 * cells, 8 * cells)
+        ]
+        if wrong:
+            return (
+                f"the file of {', '.join(wrong)} does not have the size of the "
+                f"grid ({cells} cells)"
+            )
+        if len(set(sizes.values())) > 1:
+            return "the fields are not all in the same precision"
+        return None
+
+    def prepare_continuation(
+        self,
+        end_time: Optional[float] = None,
+        wallclock_limit: Optional[float] = None,
+        quiet_time: float = 600.0,
+    ) -> float:
+        """Set a stopped run up to continue from its latest complete restart.
+
+        Sets ``[time] starttime`` to the latest complete restart in the case
+        directory (:meth:`get_restart_time`) and ``[time] endtime`` to
+        ``end_time``, then validates the case. The case counts as a restart
+        afterwards, so :meth:`create_run_script` uses :data:`RunMode.RERUN` and
+        the fields are not initialised again. No file is copied or removed:
+        MicroHH writes the output after the restart time again.
+
+        Args:
+            end_time: End time of the continued run [s]. By default, the end
+                time in the INI file is kept.
+            wallclock_limit: Wall clock limit [h], see :meth:`validate`.
+            quiet_time: Time without a new log line after which the run counts
+                as stopped [s], see :func:`monitoring.get_run_state`.
+
+        Returns:
+            The restart time [s] from which the run continues.
+
+        Raises:
+            RuntimeError: If the run is still running.
+            FileNotFoundError: If the case directory has no complete restart.
+            ValueError: If the latest complete restart is not before the end
+                time, so that nothing is left to run.
+        """
+        if monitoring.get_run_state(self.case, quiet_time) is RunState.RUNNING:
+            raise RuntimeError(
+                f"{self.case.full_name} is running: its log was written within "
+                f"the last {quiet_time:g} s."
+            )
+
+        restart_time = self.get_restart_time()
+        if end_time is None:
+            end_time = float(self.case.config["time"]["endtime"])
+        if restart_time >= end_time:
+            raise ValueError(
+                f"The latest complete restart of {self.case.full_name} "
+                f"({restart_time:g} s) is not before the end time ({end_time:g} s)."
+            )
+
+        # Whole seconds stay integers in the INI file.
+        start_time = int(restart_time) if restart_time.is_integer() else restart_time
+        self.case.modify_ini({"time": {"starttime": start_time, "endtime": end_time}})
+        self.validate(restart_time=start_time, wallclock_limit=wallclock_limit)
+        self._restart_time = restart_time
+        return restart_time
+
+    def _check_restart_ini_updated(self, restart_time: float) -> None:
         """Check if the .ini file has been updated for a restart simulation.
 
         Args:
@@ -721,7 +813,9 @@ class PreProcessing:
             return
 
         version = compatibility.read_executable_version(self.microhh_executable_path)
-        schema = compatibility.read_ini_schema(self.microhh_source_path, version)
+        schema = compatibility.read_ini_schema(
+            self.microhh_source_path, version, self.microhh_executable_path
+        )
         problems = compatibility.find_ini_problems(self.case.config, schema)
         version_name = "of unknown version" if version is None else version
 
@@ -1439,6 +1533,7 @@ class PreProcessing:
         sigma_z: Optional[Sequence[float]] = None,
         loadtime: Optional[int] = None,
         overwrite: bool = False,
+        footprint: Optional[Sequence[int]] = None,
     ) -> None:
         """Write 3D emission fields of tracer point sources and switch to them.
 
@@ -1461,6 +1556,8 @@ class PreProcessing:
             sigma_z: Standard deviation of each Gaussian blob in z [m].
             loadtime: Interval between time-dependent emission fields [s].
             overwrite: Replace existing emission files of the tracers.
+            footprint: Cells per side of each source without sigmas. By default,
+                one cell.
         """
         dtype = (
             np.float64 if self.binary_precision is None else self.binary_precision.type
@@ -1478,6 +1575,7 @@ class PreProcessing:
             loadtime=loadtime,
             dtype=dtype,
             overwrite=overwrite,
+            footprint=footprint,
         )
         self.case.modify_ini(settings)
 
