@@ -432,3 +432,69 @@ def test_mass_budget_of_a_restarted_run(tmp_path: Path) -> None:
         np.testing.assert_allclose(
             budget["simulated_ch4_mass"], 2.0 * (times - t0), rtol=1e-6
         )
+
+
+def test_footprint_spreads_the_emission_over_cells(tmp_path: Path) -> None:
+    case = _make_case(tmp_path)
+
+    settings = emissions.create_3d_emission(
+        case,
+        ["a", "b", "c"],
+        x0=[45.0, 40.0, 1.0],
+        y0=[35.0, 30.0, 59.0],
+        z0=[15.0, 25.0, 35.0],
+        strengths=[1.0, 2.0, 3.0],
+        footprint=[1, 2, 3],
+    )
+
+    ktot = _ktot(settings)
+    assert ktot == 4
+    expected = {
+        "a": (1, [3], [4], 1.0),
+        "b": (2, [2, 3], [3, 4], 2.0),
+        "c": (3, [3, 4, 5], [0, 1, 2], 3.0),  # moved into the domain
+    }
+    for tracer, (level, rows, columns, strength) in expected.items():
+        field = _read_field(case.directory / f"{tracer}_emission.0000000", ktot)
+        k, j, i = np.nonzero(field)
+        assert set(k) == {level}
+        assert sorted(set(j)) == rows
+        assert sorted(set(i)) == columns
+        assert k.size == len(rows) * len(columns)
+        assert np.ptp(field[k, j, i]) == pytest.approx(0.0)
+        assert _emitted_mass(case, field) == pytest.approx(strength)
+
+
+@pytest.mark.parametrize(
+    ("options", "match"),
+    [
+        ({"footprint": [0]}, "1 or more"),
+        ({"footprint": [1.5]}, "1 or more"),
+        ({"footprint": [1, 2]}, "2 values for 1 sources"),
+        ({"footprint": [7]}, "wider than the domain"),
+        (
+            {"footprint": [2], "sigma_x": [5.0], "sigma_y": [5.0], "sigma_z": [5.0]},
+            "not both",
+        ),
+    ],
+)
+def test_invalid_footprint_raises(
+    tmp_path: Path, options: dict[str, Any], match: str
+) -> None:
+    case = _make_case(tmp_path)
+
+    with pytest.raises(ValueError, match=match):
+        emissions.create_3d_emission(
+            case, ["ch4"], [40.0], [30.0], [20.0], [1.0], **options
+        )
+
+
+def test_rows_without_emission_take_no_space(tmp_path: Path) -> None:
+    field = np.zeros((4, 256, 4096), dtype=np.float32)
+    field[2, 100, 7] = 3.0
+
+    emissions._write_sparse(tmp_path / "field", field)
+
+    stored = np.fromfile(tmp_path / "field", dtype=np.float32)
+    np.testing.assert_array_equal(stored.reshape(field.shape), field)
+    assert (tmp_path / "field").stat().st_blocks * 512 < 0.1 * field.nbytes

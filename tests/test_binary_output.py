@@ -1,5 +1,6 @@
 """Tests for reading MicroHH binary output and converting it to NetCDF."""
 
+import logging
 import struct
 from pathlib import Path
 from typing import Optional
@@ -716,3 +717,250 @@ def test_no_time_after_end_time_is_converted(tmp_path: Path) -> None:
     for name in ("th.nc", "ch4_path.xy.nc"):
         with xr.open_dataset(tmp_path / name, decode_times=False) as ds:
             np.testing.assert_allclose(ds["time"], [0, 60])
+
+
+def _write_tracer(directory: Path, times: tuple[int, ...] = (0, 60)) -> np.ndarray:
+    """Write dumps of ``th`` that span many orders of magnitude, and return them."""
+    rng = np.random.default_rng(30)
+    values = 10.0 ** rng.uniform(-12, 0, (len(times), KTOT, JTOT, ITOT))
+    values[:, 0, 0, 0] = 1.0
+    for time, field in zip(times, values):
+        field.tofile(directory / f"th.{time:07d}")
+    return values
+
+
+def _read(path: Path, variable: str) -> np.ndarray:
+    """Return all values of a NetCDF variable."""
+    with xr.open_dataset(path, decode_times=False) as ds:
+        return ds[variable].values
+
+
+def _damage_stored_values(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Let the conversion write a value that differs from the binary file."""
+    original = binary_output._write_files
+
+    def write_files(
+        ncfile: binary_output._NcFileWriter,
+        files: list[binary_output._RawFile],
+        times: list[float],
+        cfg: binary_output._FieldConfig,
+    ) -> None:
+        original(ncfile, files, times, cfg)
+        ncfile.var[0, 0, 0, 0] = 2.0
+
+    monkeypatch.setattr(binary_output, "_write_files", write_files)
+
+
+def test_significant_bits_keep_the_relative_precision(tmp_path: Path) -> None:
+    _write_case(tmp_path)
+    values = _write_tracer(tmp_path)
+
+    failed = binary_output.convert_3d_fields(
+        tmp_path, "test.ini", variables="th", significant_bits=10
+    )
+
+    assert failed == []
+    stored = _read(tmp_path / "th.nc", "th")
+    error = np.abs(stored / values - 1).max()
+    assert 2.0**-14 < error <= 2.0**-11 * (1 + 1e-3)
+
+
+def test_relative_threshold_sets_small_values_to_zero(tmp_path: Path) -> None:
+    _write_case(tmp_path)
+    values = _write_tracer(tmp_path)
+
+    binary_output.convert_3d_fields(
+        tmp_path, "test.ini", variables="th", relative_threshold=1e-6
+    )
+
+    stored = _read(tmp_path / "th.nc", "th")
+    small = values < 1e-6
+    assert small.any()
+    assert not stored[small].any()
+    np.testing.assert_array_equal(stored[~small], values[~small].astype(np.float32))
+    with xr.open_dataset(tmp_path / "th.nc", decode_times=False) as ds:
+        assert ds["th"].attrs["zero_threshold"] == pytest.approx(1e-6)
+        assert ds["th"].attrs["zero_threshold_fraction"] == 1e-6
+        assert ds["th"].attrs["file_maximum"] == 1.0
+
+
+def test_cross_sections_are_reduced_and_removed(tmp_path: Path) -> None:
+    _write_case(tmp_path)
+    rng = np.random.default_rng(31)
+    values = 10.0 ** rng.uniform(-10, 0, (2, 2, KTOT, ITOT))
+    for t, time in enumerate((0, 60)):
+        for k, index in enumerate((0, 2)):
+            values[t, k].tofile(tmp_path / f"th.xz.000.{index:05d}.{time:07d}")
+    other = tmp_path / "u.xz.000.00000.0000000"
+    other.touch()
+
+    failed = binary_output.convert_cross_sections(
+        tmp_path,
+        "test.ini",
+        variables="th",
+        modes=["xz"],
+        significant_bits=10,
+        relative_threshold=1e-7,
+        max_mass_loss=1e-3,
+        remove_raw=True,
+    )
+
+    assert failed == []
+    stored = _read(tmp_path / "th.xz.nc", "th").transpose(0, 2, 1, 3)
+    kept = values >= 1e-7 * values.max()
+    assert not stored[~kept].any()
+    np.testing.assert_allclose(stored[kept], values[kept], rtol=2.0**-11 * 1.001)
+    assert not list(tmp_path.glob("th.xz.0*"))
+    assert other.exists()
+
+
+def test_mass_loss_above_the_limit_keeps_the_raw_files(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    _write_case(tmp_path)
+    field = np.full(KTOT * JTOT * ITOT, 0.01)
+    field[0] = 1.0
+    for time in (0, 60):
+        field.tofile(tmp_path / f"th.{time:07d}")
+    options = {"variables": "th", "relative_threshold": 0.1, "remove_raw": True}
+
+    with caplog.at_level(logging.ERROR):
+        failed = binary_output.convert_3d_fields(
+            tmp_path, "test.ini", max_mass_loss=1e-3, **options
+        )
+
+    assert failed == [tmp_path / "th.nc"]
+    assert "more than the limit of 0.001" in caplog.text
+    assert not list(tmp_path.glob("*.nc"))
+    assert not list(tmp_path.glob(".*"))
+    assert len(list(tmp_path.glob("th.0*"))) == 2
+
+    # The sum changes by 19 %, which a higher limit accepts.
+    failed = binary_output.convert_3d_fields(
+        tmp_path, "test.ini", max_mass_loss=0.5, **options
+    )
+    assert failed == []
+    assert not list(tmp_path.glob("th.0*"))
+
+
+def test_wrong_value_keeps_the_raw_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_case(tmp_path)
+    _write_tracer(tmp_path)
+    _damage_stored_values(monkeypatch)
+
+    failed = binary_output.convert_3d_fields(
+        tmp_path, "test.ini", variables="th", remove_raw=True
+    )
+
+    assert failed == [tmp_path / "th.nc"]
+    assert not list(tmp_path.glob("*.nc"))
+    assert len(list(tmp_path.glob("th.0*"))) == 2
+
+
+@pytest.mark.parametrize("bad", [np.nan, np.inf])
+@pytest.mark.parametrize("threshold", [None, 1e-6])
+def test_non_finite_values_keep_the_raw_files(
+    tmp_path: Path, bad: float, threshold: Optional[float]
+) -> None:
+    _write_case(tmp_path)
+    values = _write_tracer(tmp_path)
+    values[1, 1, 1, 1] = bad
+    values[1].tofile(tmp_path / "th.0000060")
+
+    failed = binary_output.convert_3d_fields(
+        tmp_path,
+        "test.ini",
+        variables="th",
+        relative_threshold=threshold,
+        remove_raw=True,
+    )
+
+    assert failed == [tmp_path / "th.nc"]
+    assert len(list(tmp_path.glob("th.0*"))) == 2
+
+
+def test_restart_fields_are_not_removed(tmp_path: Path) -> None:
+    _write_case(tmp_path, endtime=120)
+    _write_tracer(tmp_path, (0, 60, 120))
+    (tmp_path / "time.0000060").touch()
+
+    failed = binary_output.convert_3d_fields(
+        tmp_path, "test.ini", variables="th", remove_raw=True
+    )
+
+    assert failed == []
+    assert [p.name for p in tmp_path.glob("th.0*")] == ["th.0000060"]
+    assert _read(tmp_path / "th.nc", "th").shape[0] == 3
+
+
+def test_raw_files_stay_if_the_netcdf_file_exists(tmp_path: Path) -> None:
+    _write_case(tmp_path)
+    _write_tracer(tmp_path)
+    binary_output.convert_3d_fields(tmp_path, "test.ini", variables="th")
+
+    binary_output.convert_3d_fields(
+        tmp_path, "test.ini", variables="th", remove_raw=True
+    )
+
+    assert len(list(tmp_path.glob("th.0*"))) == 2
+
+
+def test_decimals_are_verified(tmp_path: Path) -> None:
+    _write_case(tmp_path)
+    values = np.random.default_rng(32).normal(300.0, 3.0, (2, KTOT, JTOT, ITOT))
+    for time, field in zip((0, 60), values):
+        field.tofile(tmp_path / f"th.{time:07d}")
+
+    failed = binary_output.convert_3d_fields(
+        tmp_path,
+        "test.ini",
+        variables="th",
+        least_significant_digit=2,
+        remove_raw=True,
+    )
+
+    assert failed == []
+    np.testing.assert_allclose(_read(tmp_path / "th.nc", "th"), values, atol=5e-3)
+
+
+def test_subnormal_values_pass_the_verification(tmp_path: Path) -> None:
+    _write_case(tmp_path)
+    _write_grid(tmp_path, np.float32)
+    values = np.linspace(1e-42, 2e-38, KTOT * JTOT * ITOT, dtype=np.float32)
+    for time in (0, 60):
+        values.tofile(tmp_path / f"th.{time:07d}")
+
+    assert (
+        binary_output.convert_3d_fields(
+            tmp_path, "test.ini", variables="th", significant_bits=6
+        )
+        == []
+    )
+
+
+@pytest.mark.parametrize(
+    ("options", "match"),
+    [
+        ({"significant_bits": 10, "least_significant_digit": 3}, "cannot both"),
+        ({"significant_bits": 24}, "between 1 and 23"),
+        ({"significant_bits": 0}, "between 1 and 23"),
+        ({"relative_threshold": 1.0}, "between 0 and 1"),
+        ({"max_mass_loss": -0.1}, "negative"),
+        ({"significant_bits": 10, "append": True}, "'append'"),
+        ({"remove_raw": True, "append": True}, "'append'"),
+        ({"remove_raw": True, "overwrite": True}, "'overwrite'"),
+        ({"remove_raw": True, "kmax": 1}, "all 2 levels"),
+    ],
+)
+def test_invalid_reduction_settings_raise(
+    tmp_path: Path, options: dict, match: str
+) -> None:
+    _write_case(tmp_path)
+    _write_tracer(tmp_path)
+
+    with pytest.raises(ValueError, match=match):
+        binary_output.convert_3d_fields(tmp_path, "test.ini", variables="th", **options)
+
+    assert len(list(tmp_path.glob("th.0*"))) == 2

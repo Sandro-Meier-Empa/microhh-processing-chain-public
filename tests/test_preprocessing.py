@@ -1,10 +1,11 @@
 """Tests for the pre-processing helpers."""
 
 import logging
+import os
 import shutil
 import subprocess
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Union
 
 import cscs
 import numpy as np
@@ -12,6 +13,7 @@ import pytest
 
 import microhh_processing_chain.initialisation as init
 from microhh_processing_chain import preprocessing as pre
+from microhh_processing_chain.enums import RunMode
 from microhh_processing_chain.namelist import Namelist
 
 _LOGGER_NAME = "microhh_processing_chain.preprocessing"
@@ -273,14 +275,45 @@ def test_3d_source_list_rejects_heat_and_moisture_names(
         _make_pre_processing(case)._check_source_setup()
 
 
-def _write_restart(case: init.Case, timestr: str, names: tuple[str, ...]) -> None:
-    """Create empty restart files of the given fields."""
-    for name in ("time", *names):
-        (case.directory / f"{name}.{timestr}").touch()
+def test_modify_ini_removes_emptied_group(tmp_path: Path) -> None:
+    # Regression: the empty [source] header left behind still ran the source checks.
+    case = _make_case(tmp_path)
+    case.modify_ini({"source": {"swsource": "3d", "sourcelist": "co2"}})
+
+    case.modify_ini({"source": {"swsource": None, "sourcelist": None}})
+    case.modify_ini({"master": {"wallclocklimit": None}, "time": {"endtime": None}})
+
+    assert "source" not in case.config.groups
+    assert "[source]" not in case.ini_file_path.read_text()
+    # Groups that keep a variable stay.
+    assert case.config["master"] == {"npx": 1, "npy": 1}
+    assert case.config["time"] == {"starttime": 0}
+    _make_pre_processing(case)._check_source_setup()
+
+
+def _make_gridded_case(tmp_path: Path) -> init.Case:
+    """Create a case with a small grid, for the restart files."""
+    case = _make_case(tmp_path)
+    case.modify_ini({"grid": {"itot": 4, "jtot": 3, "ktot": 2}})
+    return case
+
+
+def _write_restart(
+    case: init.Case,
+    timestr: str,
+    names: tuple[str, ...],
+    dtype: type = np.float32,
+) -> None:
+    """Create ``time.<timestr>`` and restart fields of the size of the grid."""
+    grid = case.config["grid"]
+    cells = grid["itot"] * grid["jtot"] * grid["ktot"]
+    (case.directory / f"time.{timestr}").touch()
+    for name in names:
+        np.zeros(cells, dtype=dtype).tofile(case.directory / f"{name}.{timestr}")
 
 
 def test_get_restart_time_returns_latest_up_to_target(tmp_path: Path) -> None:
-    case = _make_case(tmp_path)
+    case = _make_gridded_case(tmp_path)
     for timestr in ("0000000", "0003600", "0007200"):
         _write_restart(case, timestr, ("u", "v", "w"))
     (case.directory / "time.nc").touch()
@@ -292,7 +325,7 @@ def test_get_restart_time_returns_latest_up_to_target(tmp_path: Path) -> None:
 
 
 def test_get_restart_time_uses_iotimeprec(tmp_path: Path) -> None:
-    case = _make_case(tmp_path)
+    case = _make_gridded_case(tmp_path)
     case.modify_ini({"time": {"iotimeprec": -1}})
     _write_restart(case, "0000003", ("u", "v", "w"))
 
@@ -303,7 +336,7 @@ def test_get_restart_time_uses_iotimeprec(tmp_path: Path) -> None:
 def test_get_restart_time_skips_incomplete_restart(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    case = _make_case(tmp_path)
+    case = _make_gridded_case(tmp_path)
     case.modify_ini({"fields": {"slist": ["co2", "co"]}})
     _write_restart(case, "0003600", ("u", "v", "w", "co2", "co"))
     _write_restart(case, "0007200", ("u", "v", "w", "co2"))
@@ -314,8 +347,142 @@ def test_get_restart_time_skips_incomplete_restart(
     assert "no file of co." in _warnings(caplog)[0].getMessage()
 
 
+def _make_continuation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, log_age: float
+) -> pre.PreProcessing:
+    """Create a run that stopped at 1830 s, with restarts at 0, 900 and 1800 s.
+
+    The restart at 1800 s is incomplete, as left by a job killed while saving.
+    """
+    case = _make_gridded_case(tmp_path)
+    case.modify_ini({"thermo": {"swthermo": "dry"}})
+    for timestr in ("0000000", "0000900"):
+        _write_restart(case, timestr, ("u", "v", "w", "th"))
+    _write_restart(case, "0001800", ("u", "v", "w"))
+
+    log = case.out_file_path
+    log.write_text("ITER TIME\n0 0\n610 1830\n")
+    modified = log.stat().st_mtime - log_age
+    os.utime(log, (modified, modified))
+
+    pre_processing = _make_pre_processing(case)
+    # validate() checks the build and the full setup; only the restart is under test
+    monkeypatch.setattr(pre_processing, "_check_ini_setup_valid", lambda *_: None)
+    return pre_processing
+
+
+def test_prepare_continuation_restarts_from_last_complete_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pre_processing = _make_continuation(tmp_path, monkeypatch, log_age=3600.0)
+
+    restart_time = pre_processing.prepare_continuation(end_time=7200.0)
+
+    assert restart_time == 900.0
+    time = init.read_case(pre_processing.case.directory).config["time"]
+    assert time["starttime"] == 900
+    assert time["endtime"] == 7200.0
+    assert pre_processing._validated
+    assert pre_processing._restart_time == 900.0
+
+
+def test_prepare_continuation_gives_a_rerun_script(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pre_processing = _make_continuation(tmp_path, monkeypatch, log_age=3600.0)
+    modes = []
+    monkeypatch.setattr(
+        pre,
+        "_get_microhh_run_commands",
+        lambda **kwargs: modes.append(kwargs["mode"]) or [],
+    )
+    monkeypatch.setattr(pre.cscs, "SlurmJob", lambda **_: None)
+    pre_processing.microhh_executable_path = Path("microhh")
+    pre_processing.jobreport_path = None
+
+    pre_processing.prepare_continuation()
+    pre_processing.create_run_script()
+
+    assert modes == [RunMode.RERUN]
+
+
+def test_prepare_continuation_keeps_the_end_time_by_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pre_processing = _make_continuation(tmp_path, monkeypatch, log_age=3600.0)
+
+    pre_processing.prepare_continuation()
+
+    assert pre_processing.case.config["time"]["endtime"] == 3600
+
+
+def test_prepare_continuation_refuses_a_running_case(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pre_processing = _make_continuation(tmp_path, monkeypatch, log_age=10.0)
+
+    with pytest.raises(RuntimeError, match="is running"):
+        pre_processing.prepare_continuation()
+
+    assert pre_processing.case.config["time"]["starttime"] == 0
+
+
+def test_prepare_continuation_needs_time_left_to_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pre_processing = _make_continuation(tmp_path, monkeypatch, log_age=3600.0)
+
+    with pytest.raises(ValueError, match="not before the end time"):
+        pre_processing.prepare_continuation(end_time=900.0)
+
+    assert pre_processing.case.config["time"]["starttime"] == 0
+
+
+def test_get_restart_time_needs_all_prognostic_scalars(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Regression: only u, v, w and the scalars of slist were looked for.
+    case = _make_gridded_case(tmp_path)
+    case.modify_ini({"thermo": {"swthermo": "dry"}, "diff": {"swdiff": "tke2"}})
+    _write_restart(case, "0003600", ("u", "v", "w", "th", "sgstke"))
+    _write_restart(case, "0007200", ("u", "v", "w", "th"))
+    _write_restart(case, "0010800", ("u", "v", "w", "sgstke"))
+
+    with caplog.at_level(logging.WARNING, logger=_LOGGER_NAME):
+        assert _make_pre_processing(case).get_restart_time() == 3600
+
+    messages = sorted(record.getMessage() for record in _warnings(caplog))
+    assert "at 7200 s" in messages[1] and "no file of sgstke." in messages[1]
+    assert "at 10800 s" in messages[0] and "no file of th." in messages[0]
+
+
+def test_get_restart_time_skips_restart_with_short_file(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Regression: a file cut short by a killed job counted as complete.
+    case = _make_gridded_case(tmp_path)
+    _write_restart(case, "0003600", ("u", "v", "w"), dtype=np.float64)
+    _write_restart(case, "0007200", ("u", "v", "w"), dtype=np.float64)
+    with (case.directory / "w.0007200").open("r+b") as file:
+        file.truncate(40)
+
+    with caplog.at_level(logging.WARNING, logger=_LOGGER_NAME):
+        assert _make_pre_processing(case).get_restart_time() == 3600
+
+    assert "the file of w does not have the size" in _warnings(caplog)[0].getMessage()
+
+
+def test_get_restart_time_skips_restart_of_mixed_precision(tmp_path: Path) -> None:
+    case = _make_gridded_case(tmp_path)
+    _write_restart(case, "0003600", ("u", "v"))
+    _write_restart(case, "0003600", ("w",), dtype=np.float64)
+
+    with pytest.raises(FileNotFoundError, match="No complete restart in"):
+        _make_pre_processing(case).get_restart_time()
+
+
 def test_get_restart_time_without_restart_raises(tmp_path: Path) -> None:
-    case = _make_case(tmp_path)
+    case = _make_gridded_case(tmp_path)
     pre_processing = _make_pre_processing(case)
 
     with pytest.raises(FileNotFoundError, match="No complete restart in"):
@@ -659,7 +826,7 @@ def _make_restart_case(
     (case_directory / "test.ini").write_text("\n".join([*lines, ""]))
 
     case = init.read_case(case_directory)
-    timestr = pre._restart_time_str(case, 60)
+    timestr = pre.get_restart_time_str(case, 60)
     (case_directory / f"u.{timestr}").write_bytes(
         b"\x01" * (_ITOT * _JTOT * _KTOT * itemsize)
     )
@@ -881,3 +1048,76 @@ def test_3d_source_check_requires_microhh_fields(
     for name in expected:
         (directory / f"{name}_emission.0000000").touch()
     pre_processing._check_3d_source_files()
+
+
+def _make_remote_preprocessing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ssh_command: str
+) -> pre.PreProcessing:
+    """Create a PreProcessing for a remote cluster with an x86-64 executable.
+
+    The shell command `ssh_command` runs instead of ssh, and ``file`` is replaced.
+    """
+    pre_processing = _make_pre_processing(_make_case(tmp_path))
+    pre_processing.alps_setup.ssh_connect = "remote"
+    pre_processing.microhh_executable_path = tmp_path / "microhh"
+    pre_processing.microhh_executable_path.touch()
+    check_output = subprocess.check_output
+
+    def replace_command(
+        command: list[str], stderr: int, text: bool = False
+    ) -> Union[str, bytes]:
+        if command[0] == "file":
+            return b"microhh: ELF 64-bit LSB executable, x86-64"
+        assert command == ["ssh", "remote", "uname -m"]
+        return check_output(["sh", "-c", ssh_command], stderr=stderr, text=text)
+
+    monkeypatch.setattr(subprocess, "check_output", replace_command)
+    return pre_processing
+
+
+def test_remote_architecture_excludes_login_banner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pre_processing = _make_remote_preprocessing(
+        tmp_path, monkeypatch, "echo Welcome >&2; echo aarch64"
+    )
+    assert pre_processing._get_architecture() == "aarch64"
+
+
+def test_failed_connection_skips_architecture_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    pre_processing = _make_remote_preprocessing(
+        tmp_path, monkeypatch, "echo Permission denied >&2; exit 255"
+    )
+    caplog.clear()
+    pre_processing._check_microhh_build_architecture()
+
+    messages = [record.getMessage() for record in _warnings(caplog)]
+    assert len(messages) == 2
+    assert "Failed to connect to remote" in messages[0]
+    assert "Permission denied" in messages[0]
+    assert "Skipping architecture check" in messages[1]
+
+
+@pytest.mark.parametrize(
+    ("architecture", "expected"),
+    [
+        ("x86_64", []),
+        ("aarch64", ["Mismatch: System is aarch64, but binary is x86_64."]),
+    ],
+)
+def test_executable_is_compared_with_remote_architecture(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    architecture: str,
+    expected: list[str],
+) -> None:
+    pre_processing = _make_remote_preprocessing(
+        tmp_path, monkeypatch, f"echo {architecture}"
+    )
+    caplog.clear()
+    pre_processing._check_microhh_build_architecture()
+
+    assert [record.getMessage() for record in _warnings(caplog)] == expected

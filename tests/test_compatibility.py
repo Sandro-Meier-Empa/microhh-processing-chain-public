@@ -1,6 +1,7 @@
 """Tests for the check of an INI file against a MicroHH version."""
 
 import logging
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -69,6 +70,10 @@ init_homogeneous(lai, "lai");
 
 _NEW_ITEM_CXX = 'loadtime = input.get_item<int>("source", "{item}", "");\n'
 
+# Times of an executable whose version was set before it was linked [s since 1970].
+_FIRST_COMMIT_TIME = 1_700_000_000
+_LINK_TIME = _FIRST_COMMIT_TIME + 1000
+
 
 def _make_source_tree(tmp_path: Path) -> Path:
     """Create a minimal MicroHH source tree with a build folder."""
@@ -93,8 +98,11 @@ def _make_executable(directory: Path, version: Optional[str]) -> Path:
     return executable
 
 
-def _git(root: Path, *arguments: str) -> str:
+def _git(root: Path, *arguments: str, time: Optional[int] = None) -> str:
     """Run git in the source tree and return its output."""
+    environment = dict(os.environ)
+    if time is not None:
+        environment["GIT_COMMITTER_DATE"] = f"{time} +0000"
     result = subprocess.run(
         [
             "git",
@@ -111,16 +119,20 @@ def _git(root: Path, *arguments: str) -> str:
         capture_output=True,
         check=True,
         text=True,
+        env=environment,
     )
     return result.stdout.strip()
 
 
-def _commit(root: Path, message: str) -> str:
-    """Commit all files of the source tree and return its version."""
+def _commit(root: Path, message: str, time: Optional[int] = None) -> str:
+    """Commit all files of the source tree and return its version.
+
+    The commit is made at `time` [s since 1970], by default now.
+    """
     if not (root / ".git").exists():
         _git(root, "init")
     _git(root, "add", "src")
-    _git(root, "commit", "-m", message)
+    _git(root, "commit", "-m", message, time=time)
     if _git(root, "tag") == "":
         _git(root, "tag", "1.0.0")
     return _git(root, "describe", "--tags")
@@ -275,6 +287,89 @@ def test_dirty_build_of_older_commit_uses_its_commit(tmp_path: Path) -> None:
     assert "committed_later" not in schema.items["source"]
 
 
+def _make_outdated_build(tmp_path: Path, suffix: str = "") -> tuple[Path, Path]:
+    """Create an executable linked one commit after its version was set.
+
+    ``cmake`` ran at the first commit, ``make`` after the second one, which
+    reads the item ``before_link``.
+    """
+    root = _make_source_tree(tmp_path)
+    version = _commit(root, "first", time=_FIRST_COMMIT_TIME)
+    _add_item(root, "before_link")
+    _commit(root, "second", time=_LINK_TIME - 100)
+    executable = _make_executable(root / "build", version + suffix)
+    os.utime(executable, (_LINK_TIME, _LINK_TIME))
+    return root, executable
+
+
+def _read_schema(root: Path, executable: Path) -> compatibility.IniSchema:
+    """Read the schema of an executable."""
+    version = compatibility.read_executable_version(executable)
+    return compatibility.read_ini_schema(root, version, executable)
+
+
+@requires_git
+@pytest.mark.parametrize("suffix", ["", "-dirty"])
+def test_outdated_version_uses_working_tree_at_link_commit(
+    tmp_path: Path, suffix: str
+) -> None:
+    root, executable = _make_outdated_build(tmp_path, suffix)
+
+    schema = _read_schema(root, executable)
+
+    assert not schema.exact
+    assert schema.source.startswith(f"working tree of {root} (")
+    assert "outdated" in schema.source
+    assert "before_link" in schema.items["source"]
+
+
+@requires_git
+@pytest.mark.parametrize("suffix", ["", "-dirty"])
+def test_outdated_version_uses_link_commit(tmp_path: Path, suffix: str) -> None:
+    root, executable = _make_outdated_build(tmp_path, suffix)
+    link_commit = _git(root, "rev-parse", "HEAD")
+    _add_item(root, "after_link")
+    _commit(root, "third", time=_LINK_TIME + 100)
+
+    schema = _read_schema(root, executable)
+
+    assert not schema.exact
+    assert schema.source.startswith(f"commit {link_commit[:10]} of {root} (")
+    assert "before_link" in schema.items["source"]
+    assert "after_link" not in schema.items["source"]
+
+
+@requires_git
+def test_current_version_stays_exact_after_later_commits(tmp_path: Path) -> None:
+    root = _make_source_tree(tmp_path)
+    version = _commit(root, "first", time=_FIRST_COMMIT_TIME)
+    executable = _make_executable(root / "build", version)
+    os.utime(executable, (_LINK_TIME, _LINK_TIME))
+    _add_item(root, "after_link")
+    _commit(root, "second", time=_LINK_TIME + 100)
+
+    schema = _read_schema(root, executable)
+
+    assert schema.exact
+    assert "after_link" not in schema.items["source"]
+
+
+@requires_git
+@pytest.mark.parametrize("case", ["outside the source tree", "before the reflog"])
+def test_unknown_link_commit_uses_version(tmp_path: Path, case: str) -> None:
+    root, executable = _make_outdated_build(tmp_path)
+    if case == "outside the source tree":
+        executable = Path(shutil.copy2(executable, tmp_path / "microhh"))
+    else:
+        time = _FIRST_COMMIT_TIME - 100
+        os.utime(executable, (time, time))
+
+    schema = _read_schema(root, executable)
+
+    assert schema.exact
+    assert "before_link" not in schema.items["source"]
+
+
 @pytest.mark.parametrize(
     ("lines", "expected"),
     [
@@ -420,6 +515,26 @@ def test_unsupported_ini_warns_for_dirty_build(
     assert len(warnings) == 1
     assert "[source] loadtime: not read by this version" in warnings[0]
     assert "not raised as an error" in warnings[0]
+
+
+@requires_git
+def test_outdated_clean_build_warns_only_for_unknown_items(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    _, executable = _make_outdated_build(tmp_path)
+    pre_processing = _make_preprocessing(
+        tmp_path, executable, ["[source]", "before_link=60", "loadtime=60"]
+    )
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        pre_processing._check_ini_compatibility()
+
+    warnings = _warnings(caplog, "preprocessing")
+    assert len(warnings) == 1
+    assert "[source] loadtime: not read by this version" in warnings[0]
+    assert "before_link" not in warnings[0]
+    assert "run cmake again" in warnings[0]
 
 
 def test_check_is_skipped_without_source_tree(
