@@ -7,10 +7,12 @@ the MicroHH version, so they are taken from the MicroHH source code at the
 commit the executable was built from:
 
 1. :func:`read_executable_version` reads the ``git describe`` string that
-   MicroHH compiles into the executable.
+   MicroHH compiles into the executable. It is the version of the last
+   ``cmake`` run, so it is outdated after a later commit and only ``make``.
 2. :func:`read_ini_schema` reads the items and switch values from the calls of
    ``Input::get_item`` and ``Input::get_list`` in the source code of that
-   version.
+   version, or of the commit checked out when the executable was linked if the
+   version is outdated.
 3. :func:`find_ini_problems` compares a namelist with them.
 """
 
@@ -35,6 +37,8 @@ _VERSION_NOT_AVAILABLE = "not available"
 _DIRTY_SUFFIX = "-dirty"
 # The version is read from a binary file and passed to git as a revision.
 _REVISION_PATTERN = re.compile(r"[0-9A-Za-z][0-9A-Za-z._/-]*")
+# "<commit> HEAD@{<seconds since 1970>}", see _find_link_commit.
+_REFLOG_PATTERN = re.compile(r"([0-9a-f]+) HEAD@\{(\d+)\}")
 
 _SOURCE_FOLDER = "src"
 _INPUT_SOURCE_FILE = "input.cxx"
@@ -76,7 +80,8 @@ class IniSchema:
         source: Description of where the source code was read from.
         exact: Whether the source code is exactly the one the executable was
             built from. False for executables built with uncommitted changes
-            and whenever the commit of the executable could not be read.
+            or holding an outdated version, and whenever the commit of the
+            executable could not be read.
         items: Item names read per group.
         dynamic_items: Further accepted names per group, for groups in which
             MicroHH reads an item through a variable name. These are all
@@ -163,6 +168,35 @@ def _resolve_commit(source_directory: Path, revision: str) -> Optional[str]:
     return output.decode("ascii").strip()
 
 
+def _find_link_commit(source_directory: Path, executable: Path) -> Optional[str]:
+    """Return the commit that was checked out when an executable was linked.
+
+    This is the last entry of the git reflog before the modification time of
+    the executable.
+
+    Returns:
+        The commit hash, or None if the reflog does not go back that far or the
+        executable is outside the source tree. It may then be a copy, with
+        another modification time or from another repository.
+    """
+    executable = executable.resolve()
+    if source_directory.resolve() not in executable.parents:
+        return None
+
+    output = _run_git(
+        source_directory, "log", "-g", "--format=%H %gd", "--date=unix", "HEAD"
+    )
+    if output is None:
+        return None
+
+    link_time = executable.stat().st_mtime
+    # The newest entry comes first.
+    for commit, time in _REFLOG_PATTERN.findall(output.decode("ascii", "replace")):
+        if int(time) <= link_time:
+            return commit
+    return None
+
+
 def _read_working_tree(source_directory: Path) -> dict[str, str]:
     """Read the MicroHH source files of the working tree, by file path."""
     files = {}
@@ -196,7 +230,7 @@ def _read_commit(source_directory: Path, commit: str) -> Optional[dict[str, str]
 
 
 def _read_source_files(
-    source_directory: Path, version: Optional[str]
+    source_directory: Path, version: Optional[str], executable: Optional[Path]
 ) -> tuple[dict[str, str], str, bool]:
     """Read the source files that match an executable version best.
 
@@ -226,12 +260,29 @@ def _read_source_files(
         )
         return _read_working_tree(source_directory), working_tree, False
 
+    head = _resolve_commit(source_directory, "HEAD")
+    link_commit = (
+        None if executable is None else _find_link_commit(source_directory, executable)
+    )
+    if link_commit is not None and link_commit != commit:
+        outdated = (
+            "(the version in the executable is outdated, run cmake again before "
+            "make to update it)"
+        )
+        if link_commit == head:
+            files = _read_working_tree(source_directory)
+            return files, f"{working_tree} {outdated}", False
+        link_files = _read_commit(source_directory, link_commit)
+        if link_files is not None:
+            source = f"commit {link_commit[:10]} of {source_directory} {outdated}"
+            return link_files, source, False
+
     if not version.endswith(_DIRTY_SUFFIX):
         return files, f"commit {commit[:10]} of {source_directory}", True
 
     # The uncommitted changes of the build are unknown. They are most likely
     # still in the working tree if it is at the same commit.
-    if commit == _resolve_commit(source_directory, "HEAD"):
+    if commit == head:
         return _read_working_tree(source_directory), working_tree, False
     return (
         files,
@@ -262,7 +313,9 @@ def _is_literal(argument: str) -> bool:
 
 
 def read_ini_schema(
-    source_directory: Union[str, Path], version: Optional[str] = None
+    source_directory: Union[str, Path],
+    version: Optional[str] = None,
+    executable: Optional[Union[str, Path]] = None,
 ) -> IniSchema:
     """Read the ``.ini`` items of a MicroHH version from its source code.
 
@@ -271,6 +324,11 @@ def read_ini_schema(
     tree is used if it is at the same commit. The working tree is also used
     if `version` is None or cannot be read from the git repository. Only a
     clean build read from its commit gives an exact schema.
+
+    MicroHH sets its version when ``cmake`` runs, not when ``make`` does. If
+    `executable` is given and another commit was checked out when it was
+    linked, the source files are read from that commit instead, or from the
+    working tree if it is still at that commit.
 
     Items are collected from all ``get_item<T>("group", "item", ...)`` and
     ``get_list<T>("group", "item", ...)`` calls. The supported values of a
@@ -281,6 +339,8 @@ def read_ini_schema(
         source_directory: Root of the MicroHH repository.
         version: ``git describe`` string of the executable, as returned by
             :func:`read_executable_version`.
+        executable: Path to the MicroHH executable, to detect an outdated
+            `version`. Only used if it is inside `source_directory`.
 
     Returns:
         The items and switch values read by this MicroHH version.
@@ -295,7 +355,9 @@ def read_ini_schema(
             f"{_SOURCE_FOLDER}/{_INPUT_SOURCE_FILE} is missing."
         )
 
-    files, source, exact = _read_source_files(source_directory, version)
+    files, source, exact = _read_source_files(
+        source_directory, version, None if executable is None else Path(executable)
+    )
 
     items: defaultdict[str, set[str]] = defaultdict(set)
     dynamic_items: defaultdict[str, set[str]] = defaultdict(set)
