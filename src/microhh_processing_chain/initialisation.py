@@ -495,7 +495,9 @@ class Case:
         """Modify the ``.ini`` file of the case in-place.
 
         Values set to ``None`` are removed. Variables not present in
-        *settings* remain unchanged.
+        *settings* remain unchanged. A group that loses its last variable is
+        removed with it, because an empty ``[group]`` header still counts as
+        a configured group in the checks of the pre-processing.
 
         Args:
             settings: Nested dictionary of ``{group: {variable: value}}``
@@ -504,11 +506,15 @@ class Case:
             overwrite: Whether to allow overwriting the existing file.
         """
         for group, variables in settings.items():
+            removed = False
             for variable, value in variables.items():
                 if value is None:
                     self.config.remove_value(group=group, variable=variable)
+                    removed = True
                 else:
                     self.config.set_value(group=group, variable=variable, value=value)
+            if removed and self.config.get(group) == {}:
+                self.config.remove_value(group=group)
 
         self.config.save(self.ini_file_path, allow_overwrite=overwrite)
         self.config = Namelist(self.ini_file_path)
