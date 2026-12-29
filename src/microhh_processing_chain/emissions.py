@@ -15,6 +15,7 @@ import logging
 import os
 import shutil
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Union, cast
 
@@ -68,13 +69,17 @@ def create_3d_emission(
     loadtime: Optional[int] = None,
     dtype: FloatType = np.float64,
     overwrite: bool = False,
+    footprint: Optional[Sequence[int]] = None,
 ) -> dict[str, dict[str, object]]:
     """Write the 3D emission fields of point sources of passive tracers.
 
-    Every source is a Gaussian blob, or a single grid cell when no ``sigma_*``
-    is given. Each source emits exactly its strength, also on a stretched
-    vertical grid. Load times with identical strengths share one file through
-    hard links, so a release that switches on and off needs only a few files.
+    Every source is a Gaussian blob, or a single grid cell or square of cells
+    (``footprint``) when no ``sigma_*`` is given. Each source emits exactly its
+    strength, also on a stretched vertical grid. Load times with identical
+    strengths share one file through hard links, so a release that switches on and
+    off needs only a few files.
+    The fields are made for one tracer at a time and stored as sparse files, in
+    which rows without emission take no space.
 
     The source position, extent and the strengths at the load times are
     written to :func:`sources.source_3d_file_path` for post-processing.
@@ -97,6 +102,9 @@ def create_3d_emission(
             strengths change in time; None writes one constant field.
         dtype: Floating-point precision of the MicroHH build.
         overwrite: Replace existing emission and metadata files of the tracers.
+        footprint: Cells per side of each source without ``sigma_*``, e.g. ``[1, 2]``
+            for one cell and for 2 x 2 cells on one level. The cells nearest to the
+            position share the emission equally. By default, one cell.
 
     Returns:
         ``{"source": {...}}`` settings for :meth:`init.Case.modify_ini`. They
@@ -105,7 +113,8 @@ def create_3d_emission(
     Raises:
         ValueError: If the inputs have inconsistent lengths, a strength
             changes in time without ``loadtime``, the strength units are not
-            [kg s-1], or a source lies outside the domain.
+            [kg s-1], a source lies outside the domain, or ``footprint`` is
+            combined with ``sigma_*``.
         FileExistsError: If emission or metadata files exist and
             ``overwrite`` is False.
     """
@@ -116,6 +125,12 @@ def create_3d_emission(
         for name, values in (("x0", x0), ("y0", y0), ("z0", z0))
     }
     sigmas = _sigmas(sigma_x, sigma_y, sigma_z, nsources)
+    if sigmas is not None and footprint is not None:
+        raise ValueError("Give either 'footprint' or the sigma values, not both.")
+    sides = np.ones(nsources) if footprint is None else np.asarray(footprint)
+    sides = _per_source("footprint", cast(Sequence[float], sides), nsources)
+    if np.any(sides < 1) or np.any(sides != np.round(sides)):
+        raise ValueError("The footprint has to be a whole number of cells, 1 or more.")
     times, profiles = _strength_profiles(strengths, nsources)
 
     if loadtime is None:
@@ -135,16 +150,21 @@ def create_3d_emission(
         )
         _warn_on_smearing(case, times, profiles, load_times, load_strengths)
 
+    grid = _emission_grid(case)
+    _check_positions(grid, positions)
+    ktot = _emission_levels(grid, positions["z0"], sigmas)
+
     directory = Path(case.directory)
     metadata_path = sources.source_3d_file_path(case)
     _prepare_output(directory, sorted(set(tracers)), metadata_path, overwrite)
 
-    shapes = _source_shapes(case, positions, sigmas)
-    ktot = shapes.shape[1]
-
     iotimeprec = case.config.get("time", "iotimeprec", 0) or 0
     for tracer in dict.fromkeys(tracers):
         members = [i for i, name in enumerate(tracers) if name == tracer]
+        shapes = [
+            _source_shape(grid, i, positions, sigmas, int(sides[i]), ktot)
+            for i in members
+        ]
         written: dict[tuple[float, ...], Path] = {}
         for t, time in enumerate(load_times):
             path = directory / f"{tracer}_emission.{int(time / 10**iotimeprec):07d}"
@@ -152,8 +172,10 @@ def create_3d_emission(
             if key in written:
                 _link_or_copy(written[key], path)
                 continue
-            field = np.tensordot(np.array(key), shapes[members], axes=1)
-            field.astype(dtype).tofile(path)
+            field = key[0] * shapes[0]
+            for strength, shape in zip(key[1:], shapes[1:]):
+                field += strength * shape
+            _write_sparse(path, field.astype(dtype))
             written[key] = path
         logger.info(
             "Wrote %d emission fields for %s (%d distinct) to %s.",
@@ -353,33 +375,50 @@ def _prepare_output(
         path.unlink()
 
 
-def _source_shapes(
-    case: init.Case,
-    positions: dict[str, np.ndarray],
-    sigmas: Optional[dict[str, np.ndarray]],
-) -> np.ndarray:
-    """Return the emission field of every source for 1 kg s-1 [kg kg-1 s-1].
+@dataclass(frozen=True)
+class _EmissionGrid:
+    """Grid and base state on which the emission is normalised.
 
-    Returns:
-        Array ``(source, ktot, jtot, itot)``, clipped to the highest level
-        with emission of any source.
+    Attributes:
+        x: Cell centres in the x-direction [m].
+        y: Cell centres in the y-direction [m].
+        z: Full levels [m].
+        dz: Thickness of the levels [m].
+        rho: Base-state density on the full levels [kg m-3].
+        size: Domain size in x, y and z [m].
     """
+
+    x: np.ndarray
+    y: np.ndarray
+    z: np.ndarray
+    dz: np.ndarray
+    rho: np.ndarray
+    size: tuple[float, float, float]
+
+
+def _emission_grid(case: init.Case) -> _EmissionGrid:
+    """Return the grid and the base state of a case."""
     itot = int(case.config["grid"]["itot"])
     jtot = int(case.config["grid"]["jtot"])
     xsize = float(case.config["grid"]["xsize"])
     ysize = float(case.config["grid"]["ysize"])
     zsize = float(case.config["grid"]["zsize"])
-    x = (np.arange(itot) + 0.5) * xsize / itot
-    y = (np.arange(jtot) + 0.5) * ysize / jtot
 
     z_input = cast(xr.DataArray, io.open_initial_cond(case)["/z"]).values
     grid = microhhpy.spatial.calc_vertical_grid_2nd(z_input.astype(float), zsize)
-    z = np.asarray(grid["z"], dtype=float)
-    dz = np.asarray(grid["dz"], dtype=float)
-    rho = reference_density(case)
+    return _EmissionGrid(
+        x=(np.arange(itot) + 0.5) * xsize / itot,
+        y=(np.arange(jtot) + 0.5) * ysize / jtot,
+        z=np.asarray(grid["z"], dtype=float),
+        dz=np.asarray(grid["dz"], dtype=float),
+        rho=reference_density(case),
+        size=(xsize, ysize, zsize),
+    )
 
-    nsources = positions["x0"].size
-    for name, size in (("x0", xsize), ("y0", ysize), ("z0", zsize)):
+
+def _check_positions(grid: _EmissionGrid, positions: dict[str, np.ndarray]) -> None:
+    """Raise a ValueError if a source lies outside the domain."""
+    for name, size in zip(("x0", "y0", "z0"), grid.size):
         outside = (positions[name] < 0) | (positions[name] > size)
         if np.any(outside):
             raise ValueError(
@@ -387,45 +426,113 @@ def _source_shapes(
                 f"outside the domain [0, {size}] m."
             )
 
-    shapes = []
-    for i in range(nsources):
-        emission = microhhpy.chem.Emission_input(["s"], [0], x, y, z, dz, rho)
-        if sigmas is None:
-            emission.add_point(
-                field="s",
-                strength=1.0,
-                time=0,
-                x0=positions["x0"][i],
-                y0=positions["y0"][i],
-                z0=positions["z0"][i],
-                sw_vmr=False,
-            )
-        else:
-            emission.add_gaussian(
-                field="s",
-                strength=1.0,
-                time=0,
-                x0=positions["x0"][i],
-                y0=positions["y0"][i],
-                z0=positions["z0"][i],
-                sigma_x=sigmas["sigma_x"][i],
-                sigma_y=sigmas["sigma_y"][i],
-                sigma_z=sigmas["sigma_z"][i],
-                sw_vmr=False,
-            )
-        emission.clip()
-        shape = np.asarray(emission.data["s"][0])
-        if shape.size == 0 or not np.all(np.isfinite(shape)):
-            raise ValueError(
-                f"Source {i} has no emission on the grid; check its sigma_z and height."
-            )
-        shapes.append(shape)
 
-    ktot = max(shape.shape[0] for shape in shapes)
-    padded = np.zeros((nsources, ktot, jtot, itot))
-    for i, shape in enumerate(shapes):
-        padded[i, : shape.shape[0]] = shape
-    return padded
+def _emission_levels(
+    grid: _EmissionGrid, z0: np.ndarray, sigmas: Optional[dict[str, np.ndarray]]
+) -> int:
+    """Return the number of levels up to the highest one with emission.
+
+    A Gaussian blob ends 4 sigma_z from its centre, as in
+    :meth:`microhhpy.chem.Emission_input.add_gaussian`.
+
+    Raises:
+        ValueError: If a Gaussian blob lies between two levels.
+    """
+    if sigmas is None:
+        return max(int(np.abs(grid.z - height).argmin()) for height in z0) + 1
+
+    highest = 0
+    for i, (height, sigma_z) in enumerate(zip(z0, sigmas["sigma_z"])):
+        levels = np.flatnonzero(
+            (grid.z > height - 4 * sigma_z) & (grid.z < height + 4 * sigma_z)
+        )
+        if levels.size == 0:
+            raise ValueError(_no_emission_message(i))
+        highest = max(highest, int(levels[-1]))
+    return highest + 1
+
+
+def _no_emission_message(source: int) -> str:
+    """Return the error message for a source without emission on the grid."""
+    return f"Source {source} has no emission on the grid; check its sigma_z and height."
+
+
+def _source_shape(
+    grid: _EmissionGrid,
+    source: int,
+    positions: dict[str, np.ndarray],
+    sigmas: Optional[dict[str, np.ndarray]],
+    side: int,
+    ktot: int,
+) -> np.ndarray:
+    """Return the emission field of one source for 1 kg s-1 [kg kg-1 s-1].
+
+    Args:
+        grid: Grid and base state.
+        source: Index of the source.
+        positions: ``x0``, ``y0`` and ``z0`` of all sources [m].
+        sigmas: Widths of all Gaussian blobs [m], or None for sources on cells.
+        side: Cells per side of a source on cells.
+        ktot: Number of levels of the field.
+
+    Returns:
+        Array ``(ktot, jtot, itot)``.
+    """
+    emission = microhhpy.chem.Emission_input(
+        ["s"], [0], grid.x, grid.y, grid.z[:ktot], grid.dz[:ktot], grid.rho[:ktot]
+    )
+    x0, y0, z0 = (float(positions[name][source]) for name in ("x0", "y0", "z0"))
+    if sigmas is None:
+        for y_cell in _footprint_cells(y0, grid.y, side):
+            for x_cell in _footprint_cells(x0, grid.x, side):
+                emission.add_point(
+                    field="s",
+                    strength=1.0 / side**2,
+                    time=0,
+                    x0=x_cell,
+                    y0=y_cell,
+                    z0=z0,
+                    sw_vmr=False,
+                )
+    else:
+        emission.add_gaussian(
+            field="s",
+            strength=1.0,
+            time=0,
+            x0=x0,
+            y0=y0,
+            z0=z0,
+            sigma_x=sigmas["sigma_x"][source],
+            sigma_y=sigmas["sigma_y"][source],
+            sigma_z=sigmas["sigma_z"][source],
+            sw_vmr=False,
+        )
+    shape = np.asarray(emission.data["s"][0])
+    if not np.all(np.isfinite(shape)) or not shape.any():
+        raise ValueError(_no_emission_message(source))
+    return shape
+
+
+def _footprint_cells(position: float, centres: np.ndarray, side: int) -> np.ndarray:
+    """Return the centres of the ``side`` neighbouring cells around a position [m]."""
+    if side > centres.size:
+        raise ValueError(
+            f"A footprint of {side} cells is wider than the domain ({centres.size})."
+        )
+    middles = 0.5 * (centres[: centres.size - side + 1] + centres[side - 1 :])
+    first = int(np.abs(middles - position).argmin())
+    return centres[first : first + side]
+
+
+def _write_sparse(path: Path, field: np.ndarray) -> None:
+    """Write an array as a raw file in which rows of zeros take no disk space."""
+    rows = np.ascontiguousarray(field).reshape(-1, field.shape[-1])
+    row_bytes = rows.shape[1] * rows.itemsize
+    with path.open("wb") as file:
+        file.truncate(rows.nbytes)
+        for row in np.flatnonzero(rows.any(axis=1)):
+            file.seek(int(row) * row_bytes)
+            file.write(rows[row].tobytes())
 
 
 def _link_or_copy(source: Path, target: Path) -> None:
