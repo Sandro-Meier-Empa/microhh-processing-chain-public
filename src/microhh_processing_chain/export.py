@@ -269,10 +269,7 @@ def _source_settings(
     sigma_y = value("sigma_y")
     if np.isnan(sigma_x) or np.isnan(sigma_y):
         # A 3D source on a single grid cell spans that cell.
-        diameter = max(
-            case.config["grid"]["xsize"] / case.config["grid"]["itot"],
-            case.config["grid"]["ysize"] / case.config["grid"]["jtot"],
-        )
+        diameter = max(case.grid_spacing())
     else:
         # 4-sigma rule, as in PostProcessing.create_sources_dataset.
         diameter = 4.0 * max(sigma_x, sigma_y)
@@ -595,9 +592,7 @@ def _mean_wind(
 
 def _grid_spacing(case: init.Case, dataset: xr.Dataset) -> tuple[float, float]:
     """Return ``(dx, dy)`` from the ``.ini`` grid, checked against the axes."""
-    grid = case.config["grid"]
-    dx = float(grid["xsize"]) / int(grid["itot"])
-    dy = float(grid["ysize"]) / int(grid["jtot"])
+    dx, dy = case.grid_spacing()
     for name, step in (("x", dx), ("y", dy)):
         values = np.asarray(dataset[name].values, dtype=float)
         if values.size > 1 and not np.allclose(
