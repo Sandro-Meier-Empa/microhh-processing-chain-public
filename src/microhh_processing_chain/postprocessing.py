@@ -34,6 +34,11 @@ logger = logging.getLogger(__name__)
 XarrayData = TypeVar("XarrayData", xr.Dataset, xr.DataTree)
 
 
+def _binary_zip_name(file_pattern: str) -> str:
+    """Return the name of the archive of the binary files of a pattern."""
+    return "binary_files.zip" if file_pattern == "^.*" else f"{file_pattern}.zip"
+
+
 def _find_mismatches(source: Path, target: Path) -> list[Path]:
     """Return the paths whose content differs between two files or directories.
 
@@ -675,16 +680,23 @@ class PostProcessing:
     ) -> None:
         """Zip all binary files matching the given pattern together.
 
+        The archive is written to the case directory as ``<file_pattern>.zip``,
+        or as ``binary_files.zip`` for the default pattern. It gets its name
+        only after its content has been checked against the files, and the
+        files are removed only after that.
+
         Args:
             file_pattern:
-                Pattern of files to zip.
+                Regular expression for the names of the files to zip, without
+                the 7-digit time at their end.
             remove_files:
-                Specify if the grid files should be removed after zipping them together.
+                Specify if the files should be removed after zipping them together.
+
+        Raises:
+            OSError: The archive does not hold the files unchanged. It is
+                removed and no file is deleted.
         """
-        zip_filename = (
-            f"{file_pattern}.zip" if file_pattern != "^.*" else "binary_files.zip"
-        )
-        zip_file_path = Path(self.case.directory, zip_filename)
+        zip_file_path = self.case.directory / _binary_zip_name(file_pattern)
 
         if zip_file_path.exists():
             logger.info("%s already exists. Skipping...", zip_file_path)
@@ -702,9 +714,27 @@ class PostProcessing:
             )
             return
 
-        with zipfile.ZipFile(zip_file_path, "w") as zip_file:
-            for file in tqdm(matching_files, desc="Zipping files", unit="file"):
-                zip_file.write(file, file.name)
+        # Under its final name, an archive cut short by a killed job would be
+        # skipped as existing by the next call.
+        partial = zip_file_path.with_name(f"{zip_file_path.name}.part")
+        try:
+            with zipfile.ZipFile(partial, "w") as zip_file:
+                for file in tqdm(matching_files, desc="Zipping files", unit="file"):
+                    zip_file.write(file, file.name)
+
+            with zipfile.ZipFile(partial) as zip_file:
+                corrupt = zip_file.testzip()
+                zipped = {info.filename: info.file_size for info in zip_file.infolist()}
+            if corrupt is not None or zipped != {
+                file.name: file.stat().st_size for file in matching_files
+            }:
+                raise OSError(
+                    f"'{zip_file_path}' does not hold its files unchanged. "
+                    "No file was removed."
+                )
+            partial.replace(zip_file_path)
+        finally:
+            partial.unlink(missing_ok=True)
 
         logger.info("%d files were zipped to '%s'.", len(matching_files), zip_file_path)
 
@@ -712,16 +742,42 @@ class PostProcessing:
             for file in tqdm(matching_files, desc="Removing files", unit="file"):
                 file.unlink()
 
-    def unzip_binary_files(self, remove_zip_file: bool = False) -> None:
-        """Unzip the binary grid files to scratch."""
-        zip_filename = Path(self.case.directory, "binary_grid_files.zip")
+    def unzip_binary_files(
+        self, remove_zip_file: bool = False, file_pattern: str = "^.*"
+    ) -> None:
+        """Unzip the archive of :meth:`zip_binary_files` into the case directory.
+
+        Args:
+            remove_zip_file:
+                Specify if the archive should be removed after its files have
+                been extracted completely.
+            file_pattern:
+                Pattern the archive was written with, which names it.
+
+        Raises:
+            OSError: A file was not extracted completely. The archive is kept.
+        """
+        zip_filename = self.case.directory / _binary_zip_name(file_pattern)
 
         if not zip_filename.exists():
             logger.warning("%s does not exist. Skipping...", zip_filename)
             return
 
         with zipfile.ZipFile(zip_filename, "r") as zip_ref:
+            members = zip_ref.infolist()
             zip_ref.extractall(self.case.directory)
+
+        incomplete = [
+            member.filename
+            for member in members
+            if (self.case.directory / member.filename).stat().st_size
+            != member.file_size
+        ]
+        if incomplete:
+            raise OSError(
+                f"Files of '{zip_filename}' were not extracted completely: "
+                f"{', '.join(incomplete)}."
+            )
 
         logger.info(
             "Files from '%s' successfully extracted to '%s'",
