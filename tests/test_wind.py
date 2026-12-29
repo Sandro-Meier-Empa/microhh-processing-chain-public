@@ -17,7 +17,8 @@ def test_calculate_u_star_neutral_matches_log_profile() -> None:
     u_star = wind.calculate_u_star(wind_speed, z, z0, t=290.0, e=0.0, h_turb=1e-9)
 
     assert np.isscalar(u_star)
-    assert u_star == pytest.approx(0.4 * wind_speed / np.log(z / z0), rel=1e-6)
+    # The stability correction is small this close to neutral, but not zero.
+    assert u_star == pytest.approx(0.4 * wind_speed / np.log(z / z0), rel=1e-4)
 
 
 def test_calculate_u_star_with_zero_sensible_heat_flux() -> None:
@@ -71,6 +72,55 @@ def test_calculate_u_star_without_solution_raises() -> None:
     # 1 m s-1 under -30 W m-2: the stable correction exceeds the wind.
     with pytest.raises(ValueError, match="No friction velocity"):
         wind.calculate_u_star(1.0, 10.0, 0.01, t=290.0, e=0.0, h=-30.0)
+
+
+@pytest.mark.parametrize(
+    ("wind_speed", "z0", "heat_flux"),
+    [(5.0, 0.1, 100.0), (3.0, 0.1, 20.0), (8.0, 0.01, 100.0), (2.0, 0.1, 5.0)],
+)
+def test_calculate_u_star_near_neutral_has_solution(
+    wind_speed: float, z0: float, heat_flux: float
+) -> None:
+    # Regression: the correction was left out near neutral, so the wind jumped with
+    # u* and skipped these wind speeds.
+    u_star = wind.calculate_u_star(wind_speed, 10.0, z0, t=300.0, e=0.0, h=heat_flux)
+
+    profile = wind.get_wind_profile([10.0], z0, u_star, t=300.0, h=heat_flux)
+    assert profile[0] == pytest.approx(wind_speed, rel=1e-6)
+
+
+def test_wind_profile_is_continuous_through_neutral() -> None:
+    z = np.array([2.0, 10.0, 50.0])
+    z_over_l = np.linspace(-0.3, 0.3, 601)
+
+    profiles = np.array(
+        [
+            wind.get_wind_profile(z, 0.1, 0.3, t=300.0, l_mo=10.0 / zeta)
+            for zeta in z_over_l[z_over_l != 0]
+        ]
+    )
+
+    # The wind rises steadily from unstable to stable: a neutral range would be flat.
+    assert np.all(np.diff(profiles, axis=0) > 0)
+
+    # Both sides meet the neutral wind.
+    neutral = 0.3 / 0.4 * np.log(z / 0.1)
+    for l_mo in (-1e9, 1e9, np.inf):
+        profile = wind.get_wind_profile(z, 0.1, 0.3, t=300.0, l_mo=l_mo)
+        np.testing.assert_allclose(profile, neutral, rtol=1e-4)
+
+
+def test_wind_profile_from_given_wind_with_heat_flux_meets_wind() -> None:
+    # Regression: the solver and the profile could choose different corrections, so
+    # the profile missed the wind and was replaced by a homogeneous one.
+    z = np.arange(10.0, 500.0, 10.0)
+
+    profile = wind.wind_profile_from_given_wind(
+        z, 5.0, 10.0, 0.1, 300.0, 0.0, sensible_heat_flux=50.0, threshold=0.01
+    )
+
+    assert profile[0] == pytest.approx(5.0, rel=1e-6)
+    assert np.all(np.diff(profile) > 0)
 
 
 def test_monin_obukhov_length_is_infinite_without_heat_flux() -> None:

@@ -2,7 +2,7 @@
 
 import logging
 from pathlib import Path
-from typing import Literal, Optional, Union
+from typing import Optional, Union
 
 import ddeq
 import ls2d
@@ -683,13 +683,15 @@ def get_wind_profile(
     h_turb: Optional[float] = None,
     e: float = 0,
     displacement_height: float = 0,
-    stability_criterion: Literal["MO", "Ri"] = "Ri",
     kappa: float = 0.4,
 ) -> np.ndarray:
     """Calculate the wind profile based on the logarithmic wind profile equation.
 
     Give either the sensible heat flux H [W/m2] or the turbulent sensible
     heat flux [K m/s].
+
+    The stability correction follows the sign of the Monin-Obukhov length and
+    is continuous through neutral conditions.
 
     Source: Bonan turbulent flux notes. Entries marked with ``*`` are from
     Wyngaard, Turbulence in the Atmosphere.
@@ -704,7 +706,6 @@ def get_wind_profile(
         h_turb: Turbulent sensible heat flux.
         e: Water vapor flux.
         displacement_height: Zero-plane displacement height.
-        stability_criterion: Stability criterion to use ('MO' or 'Ri').
         kappa: von Kármán constant.
 
     Returns:
@@ -736,20 +737,11 @@ def get_wind_profile(
 
         l_mo = calculate_monin_obukhov_length(u_star, t, h_turb_value)
 
-    if stability_criterion == "Ri":
-        # fsolve passes u_star, and hence l_mo, as a one-element array
-        stability = _determine_stability_ri(float(np.squeeze(np.nanmean(z) / l_mo)))
-    else:
-        stability = _determine_stability_mo(l_mo)
-
-    if stability == "stable":
-        stability_correction = _correction_stable(z - displacement_height, l_mo)
-    elif stability == "neutral":
-        stability_correction = np.zeros_like(z, dtype=np.float64)
-    elif stability == "unstable":
-        stability_correction = _correction_unstable(z - displacement_height, l_mo)
-    else:
-        raise ValueError(f"Unknown stability: {stability}")
+    # Without a neutral range, in which the correction would be left out: the wind
+    # would jump at its limits, and some wind speeds would have no u_star. Both
+    # corrections go to zero for z/L -> 0 and are zero for an infinite l_mo.
+    correction = _correction_stable if l_mo > 0 else _correction_unstable
+    stability_correction = correction(z - displacement_height, l_mo)
 
     uz = (u_star / kappa) * (
         np.log((z - displacement_height) / z0) - stability_correction
@@ -804,54 +796,6 @@ def calculate_monin_obukhov_length(
         return np.inf
     l_mo = -(u_star**3 * t0) / (kappa * g * h_turb)
     return l_mo
-
-
-def _determine_stability_mo(l_mo: float, threshold: float = 500) -> str:
-    """Determine the stability regime based on the Monin-Obukhov length (L).
-
-    Based on published wind-lidar turbulence error classifications.
-    Or from: https://onlinelibrary.wiley.com/doi/full/10.1002/we.1528
-
-    Args:
-        l_mo: Monin-Obukhov length [m].
-        threshold: Threshold for neutral stability.
-
-    Returns:
-        str: Stability regime ("stable", "neutral", or "unstable").
-    """
-    if l_mo > 0 and threshold > l_mo:
-        return "stable"
-    elif l_mo < 0 and -threshold < l_mo:
-        return "unstable"
-    else:
-        return "neutral"
-
-
-def _determine_stability_ri(
-    ri: float, unstable_threshold: float = -0.1, stable_threshold: float = 0.05
-) -> str:
-    """Determine the stability regime based on the Richardson number (ri).
-
-    Based on common Richardson-number dispersion-regime thresholds.
-
-    Args:
-        ri: Richardson number.
-        unstable_threshold: Values below this threshold are unstable.
-        stable_threshold: Values above this threshold are stable.
-
-    Returns:
-        str: Stability regime ("stable", "neutral", or "unstable").
-    """
-    stable = np.sum(ri > stable_threshold)
-    unstable = np.sum(ri < unstable_threshold)
-    neutral = np.sum((ri >= unstable_threshold) & (ri <= stable_threshold))
-
-    if stable > unstable and stable > neutral:
-        return "stable"
-    elif unstable > stable and unstable > neutral:
-        return "unstable"
-    else:
-        return "neutral"
 
 
 def _correction_stable(

@@ -1,5 +1,19 @@
 # Changelog
 
+## 2026-12-30
+
+### Removed
+
+- `wind.get_wind_profile()` no longer takes `stability_criterion`, see below.
+
+### Fixed
+
+- `wind.get_wind_profile()` left out the stability correction near neutral, so the wind
+  jumped with the friction velocity. `wind.calculate_u_star()` then raised a
+  `ValueError` for some ordinary wind speeds, such as 5 m s-1 at 10 m with 100 W m-2
+  over a roughness length of 0.1 m. The correction now always applies and goes to
+  zero at neutral. Friction velocities and wind profiles near neutral change.
+
 ## 2026-12-29
 
 ### Added
