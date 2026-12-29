@@ -1,5 +1,66 @@
 # Changelog
 
+## 2026-12-29
+
+### Added
+
+- `nesting` module: run a fine case with open lateral boundaries in a box of a coarser
+  case. `outer_settings()` and `inner_settings()` give the `.ini` settings of both
+  runs, `write_inner_state()` interpolates the state of the outer run, and
+  `link_boundary_files()` links its boundary files after checking that they are
+  complete. `notebooks/nested-run-example.ipynb` shows a whole nested run.
+- `Case.grid_spacing()` returns the horizontal grid spacing [m] in x and y.
+- `emissions.create_3d_emission()` and `PreProcessing.create_3d_emission()` take
+  `footprint`, the cells per side over which a source without `sigma_*` emits.
+- `monitoring.get_run_state()` returns whether a run is built, running, stopped or
+  finished (`enums.RunState`), and `monitoring.get_model_time()` its model time.
+  Both read only the MicroHH log, so they need no Slurm job id and also hold for
+  cases that share one job.
+- `PreProcessing.prepare_continuation()` sets a stopped run up to continue from its
+  latest complete restart, optionally to a later end time.
+- `binary_output.convert_cross_sections()` and `convert_3d_fields()` take
+  `significant_bits` (relative rounding), `relative_threshold` (small values to
+  zero), `max_mass_loss` and `remove_raw`. With any of them, every value is compared
+  with the binary output before the NetCDF file appears. `remove_raw` removes only
+  binary files that passed, and keeps the 3D fields of restart times.
+
+### Changed
+
+- `wind.calculate_u_star()` raises a `ValueError` if no friction velocity gives the
+  wind speed, as for a weak wind with a strong downward heat flux. It returned a
+  wrong value before.
+- `PreProcessing.get_restart_time()` also needs the thermodynamic scalars and
+  `sgstke`, and files of the size of the grid.
+- `emissions.create_3d_emission()` makes the fields of one tracer at a time, only up
+  to the highest level with emission, and writes sparse files. This needs much less
+  memory and disk space with many sources.
+- `preprocessing.get_restart_time_str()` replaces the private
+  `_restart_time_str()`.
+- `PostProcessing.zip_binary_files()` checks the archive before it removes files.
+  `unzip_binary_files()` takes `file_pattern`.
+
+### Fixed
+
+- `wind.calculate_virtual_turbulent_heat_flux()` returned the flux divided by the
+  temperature. The Obukhov length was about 300 times too long, so
+  `calculate_u_star()` and `wind_profile_from_given_wind()` nearly ignored the heat
+  flux. Friction velocities and wind profiles calculated with a heat flux change.
+- `PostProcessing.unzip_binary_files()` looked for an archive name that
+  `zip_binary_files()` does not write.
+- `Case.modify_ini()` left an empty group behind when it removed the last item of
+  the group.
+- `monitoring.get_simulation_progress_from_out()` returned `nan` for a MicroHH log
+  without a time step and a wrong time if the last line was only partly written. This
+  also corrects `add_progress_to_df()` and `print_simulation_progress()`.
+- `PreProcessing` skipped the check that the MicroHH executable fits the
+  architecture of the cluster whenever the cluster is reached over SSH. An executable
+  for another architecture is now logged as an error there too.
+- `PreProcessing.validate()` reported `.ini` items as not read by MicroHH if the
+  executable was rebuilt with `make` after new commits, because the version in the
+  executable is the one of the last `cmake` run. It now uses the commit that was
+  checked out when the executable was linked, and then only logs a warning. For this,
+  `compatibility.read_ini_schema()` takes `executable`.
+
 ## 2026-12-22
 
 ### Added
