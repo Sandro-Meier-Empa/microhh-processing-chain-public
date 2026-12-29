@@ -53,11 +53,21 @@ class RunMode(str, Enum):
     RESTART = "restart"
 
 
+class RunState(str, Enum):
+    """States of a MicroHH run, as read from its log."""
+
+    BUILT = "built"
+    RUNNING = "running"
+    STOPPED = "stopped"
+    FINISHED = "finished"
+
+
 __all__ = [
     "FileType",
     "InitMethod",
     "Precision",
     "RunMode",
+    "RunState",
     "Stability",
     "WindIntegrationMethod",
 ]
