@@ -282,20 +282,22 @@ class PreProcessing:
         If ssh_connect is provided, get the architecture of the remote system.
 
         Returns:
-            str: Architecture of the system (e.g., 'x86_64', 'aarch64').
+            Architecture of the system (e.g., 'x86_64', 'aarch64'), or None if the
+            connection to the remote system fails.
         """
         if self.alps_setup.ssh_connect:
             try:
-                subprocess.check_output(
+                # A login banner goes to stderr and is not part of the architecture.
+                return subprocess.check_output(
                     ["ssh", self.alps_setup.ssh_connect, "uname -m"],
-                    stderr=subprocess.STDOUT,
+                    stderr=subprocess.PIPE,
                     text=True,  # Python 3.7+
                 ).strip()
             except subprocess.CalledProcessError as e:
                 logger.warning(
                     "Failed to connect to %s. SSH error:\n%s",
                     self.alps_setup.ssh_connect,
-                    e.output.strip(),
+                    e.stderr.strip(),
                 )
                 return None
         else:
