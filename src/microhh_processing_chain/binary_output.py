@@ -27,6 +27,10 @@ file per variable, or per variable and cross-section mode. With ``append``,
 the times of a restarted run that are later than the last time in an existing
 NetCDF file are added to that file.
 
+The files can be stored with a relative precision and without negligible values.
+Every value is then compared with the binary output before the NetCDF file
+appears under its name, and the binary output can be removed.
+
 Adapted from ``python/microhh_tools.py``, ``python/cross_to_nc.py`` and
 ``python/3d_to_nc.py`` of MicroHH (https://github.com/microhh/microhh).
 """
@@ -216,6 +220,8 @@ class _NcFileWriter:
             compressed, which makes the file about 2 to 3 times smaller for
             turbulent fields. None keeps all digits.
         append: Open an existing file for appending.
+        significant_bits: Number of mantissa bits of the data variable to keep,
+            rounded with BitRound. None keeps all bits.
         chunksizes: Chunk sizes of the data variable in the order of its
             dimensions, or None for the default of the NetCDF library. An
             existing file keeps its chunks.
@@ -242,6 +248,7 @@ class _NcFileWriter:
         least_significant_digit: Optional[int] = None,
         append: bool = False,
         chunksizes: Optional[tuple[int, ...]] = None,
+        significant_bits: Optional[int] = None,
     ) -> None:
         self.appending = append and Path(filename).is_file()
         self.n_existing = 0
@@ -282,6 +289,8 @@ class _NcFileWriter:
             zlib=compression,
             chunksizes=chunksizes,
             least_significant_digit=least_significant_digit,
+            significant_digits=significant_bits,
+            quantize_mode="BitRound",
         )
 
     def _open_existing(
@@ -402,6 +411,246 @@ def get_cross_indices(
     return indices, halflevel
 
 
+@dataclass(frozen=True)
+class _Reduction:
+    """Settings for the lossy storage and the verification of a NetCDF file.
+
+    Attributes:
+        significant_bits: Number of mantissa bits to keep.
+        least_significant_digit: Number of decimals to keep.
+        relative_threshold: Values below this fraction of the largest absolute
+            value of the file are set to zero.
+        max_mass_loss: Largest relative change of the sum of a binary file.
+        remove_raw: Remove the binary files after the verification.
+    """
+
+    significant_bits: Optional[int] = None
+    least_significant_digit: Optional[int] = None
+    relative_threshold: Optional[float] = None
+    max_mass_loss: Optional[float] = None
+    remove_raw: bool = False
+
+    @property
+    def verify(self) -> bool:
+        """Whether the NetCDF file is compared with the binary files."""
+        return (
+            self.significant_bits is not None
+            or self.relative_threshold is not None
+            or self.max_mass_loss is not None
+            or self.remove_raw
+        )
+
+    def check(self, append: bool, overwrite: bool) -> None:
+        """Raise a ValueError for settings that are invalid or exclude each other."""
+        if (
+            self.significant_bits is not None
+            and self.least_significant_digit is not None
+        ):
+            raise ValueError(
+                "'significant_bits' and 'least_significant_digit' cannot both be set."
+            )
+        if self.relative_threshold is not None and not 0 < self.relative_threshold < 1:
+            raise ValueError(
+                "'relative_threshold' has to lie between 0 and 1, not "
+                f"{self.relative_threshold}."
+            )
+        if self.max_mass_loss is not None and self.max_mass_loss < 0:
+            raise ValueError(
+                f"'max_mass_loss' cannot be negative, but is {self.max_mass_loss}."
+            )
+        if append and self.verify:
+            raise ValueError(
+                "'significant_bits', 'relative_threshold', 'max_mass_loss' and "
+                "'remove_raw' cannot be combined with 'append': the times already "
+                "in the file cannot be verified."
+            )
+        if overwrite and self.remove_raw:
+            raise ValueError(
+                "'remove_raw' cannot be combined with 'overwrite': an existing file "
+                "can hold times whose binary files have been removed."
+            )
+
+    def check_bits(self, precision: Optional[Precision], grid: Grid) -> None:
+        """Raise a ValueError if the output precision lacks ``significant_bits``."""
+        if self.significant_bits is None:
+            return
+        if precision is None:
+            single = grid.dtype.itemsize == 4
+        else:
+            single = precision == Precision.SINGLE
+        largest = 23 if single else 52
+        if not 1 <= self.significant_bits <= largest:
+            raise ValueError(
+                f"'significant_bits' has to lie between 1 and {largest}, not "
+                f"{self.significant_bits}."
+            )
+
+
+@dataclass(frozen=True)
+class _RawFile:
+    """Binary file and where its values belong in the NetCDF variable.
+
+    Attributes:
+        path: Binary file.
+        parts: Index into the NetCDF variable and shape of the consecutive
+            parts of the file.
+    """
+
+    path: Path
+    parts: list[tuple[tuple[Union[int, slice], ...], tuple[int, ...]]]
+
+    def read(self, grid: Grid) -> Iterator[tuple[tuple, np.ndarray]]:
+        """Yield the index and the values of every part."""
+        reader = BinaryReader(grid, self.path)
+        for index, shape in self.parts:
+            yield index, reader.read(math.prod(shape)).reshape(shape)
+
+
+def _largest_value(files: list[_RawFile], grid: Grid) -> float:
+    """Return the largest absolute value of binary files.
+
+    Raises:
+        ValueError: If a file holds NaN or infinite values.
+    """
+    largest = 0.0
+    for file in files:
+        for _, values in file.read(grid):
+            value = max(float(values.max()), -float(values.min()))
+            if not math.isfinite(value):
+                raise ValueError(f"{file.path.name} holds NaN or infinite values.")
+            largest = max(largest, value)
+    return largest
+
+
+def _cut_small_values(values: np.ndarray, dtype: np.dtype, cut: float) -> np.ndarray:
+    """Return ``values`` as ``dtype``, with absolute values below ``cut`` set to 0."""
+    result = values.astype(dtype)
+    if cut > 0:
+        result[np.abs(result) < dtype.type(cut)] = 0
+    return result
+
+
+def _write_files(
+    ncfile: _NcFileWriter,
+    files: list[_RawFile],
+    times: list[float],
+    cfg: Union["_CrossConfig", "_FieldConfig"],
+) -> None:
+    """Write binary files to the NetCDF file.
+
+    Args:
+        ncfile: Writer of the NetCDF file.
+        files: Binary files in the order of their times.
+        times: Output time of every file [s].
+        cfg: Settings of the conversion.
+    """
+    dtype = np.dtype(ncfile.var.dtype)
+    fraction = cfg.reduction.relative_threshold
+    cut = 0.0
+    if fraction is not None:
+        largest = _largest_value(files, cfg.grid)
+        cut = float(dtype.type(fraction * largest))
+        ncfile.var.zero_threshold = cut
+        ncfile.var.zero_threshold_fraction = fraction
+        ncfile.var.file_maximum = largest
+
+    for i, (file, time) in enumerate(zip(files, times)):
+        logger.info("Processing %s", file.path.name)
+        for index, values in file.read(cfg.grid):
+            ncfile.var[index] = (
+                values if fraction is None else _cut_small_values(values, dtype, cut)
+            )
+        # The time comes after all files of a time, so a failed read leaves it
+        # masked and a later append writes this time again.
+        if i + 1 == len(files) or times[i + 1] != time:
+            ncfile.dimvar["time"][file.parts[0][0][0]] = time
+
+
+def _verify_file(
+    path: Path,
+    variable: str,
+    files: list[_RawFile],
+    cfg: Union["_CrossConfig", "_FieldConfig"],
+) -> None:
+    """Compare a NetCDF file with the binary files it was written from.
+
+    The values are compared in the precision of the NetCDF file. They may differ
+    by the rounding error of ``significant_bits`` or ``least_significant_digit``
+    and have to be equal without them. Values below the zero threshold have to be
+    zero.
+
+    Args:
+        path: NetCDF file.
+        variable: Name of the variable.
+        files: Binary files that were written to it.
+        cfg: Settings of the conversion.
+
+    Raises:
+        ValueError: If a value differs by more than the rounding error, is not
+            finite, or the sum of a file changes by more than
+            ``max_mass_loss``.
+    """
+    reduction = cfg.reduction
+    with netCDF4.Dataset(path) as dataset:
+        dataset.set_auto_maskandscale(False)
+        field = dataset[variable]
+        dtype = np.dtype(field.dtype)
+        cut = 0.0
+        if reduction.relative_threshold is not None:
+            cut = float(field.zero_threshold)
+
+        for file in files:
+            total = total_stored = 0.0
+            for index, values in file.read(cfg.grid):
+                stored = field[index]
+                expected = _cut_small_values(values, dtype, cut)
+                allowed = _rounding_error(expected, reduction)
+                with np.errstate(invalid="ignore"):
+                    error = np.abs(stored.astype(np.float64) - expected)
+                # Written so that NaN and infinite values fail.
+                if not (error <= allowed).all() or not np.isfinite(expected).all():
+                    raise ValueError(
+                        f"{variable} differs from {file.path.name} by more than the "
+                        "rounding error, or is not finite."
+                    )
+                total += float(values.sum(dtype=np.float64))
+                total_stored += float(stored.sum(dtype=np.float64))
+
+            if reduction.max_mass_loss is None:
+                continue
+            change = abs(total_stored - total)
+            if change > reduction.max_mass_loss * abs(total):
+                relative = change / abs(total) if total != 0 else math.inf
+                raise ValueError(
+                    f"The sum of {file.path.name} changes by {relative:.2e}, more "
+                    f"than the limit of {reduction.max_mass_loss:g}."
+                )
+
+
+def _rounding_error(expected: np.ndarray, reduction: _Reduction) -> np.ndarray:
+    """Return the largest allowed error of every value in ``expected``."""
+    magnitude = np.abs(expected).astype(np.float64)
+    if reduction.significant_bits is not None:
+        # The exponent of subnormal numbers is fixed, and so is their error.
+        smallest = np.where(magnitude > 0, float(np.finfo(expected.dtype).tiny), 0.0)
+        return 2.0 ** -(reduction.significant_bits + 1) * np.maximum(
+            magnitude, smallest
+        )
+    if reduction.least_significant_digit is not None:
+        bits = math.ceil(reduction.least_significant_digit * math.log2(10))
+        return 0.5 / 2.0**bits + float(np.finfo(expected.dtype).eps) * magnitude
+    return np.zeros_like(magnitude)
+
+
+def _remove_raw_files(files: list[_RawFile]) -> None:
+    """Remove binary files that are stored in a verified NetCDF file."""
+    for file in files:
+        try:
+            file.path.unlink(missing_ok=True)
+        except OSError:
+            logger.exception("Could not remove %s", file.path)
+
+
 def _run_workers(
     worker: Callable[[tuple[list[str], _ConfigT]], list[Path]],
     variables: list[str],
@@ -460,6 +709,7 @@ class _CrossConfig:
     overwrite: bool
     output_directory: Path
     append: bool
+    reduction: _Reduction
 
 
 def _prepare_output_file(filename: Path, overwrite: bool, append: bool) -> bool:
@@ -496,15 +746,16 @@ def _open_output_file(
     precision: Optional[Precision],
     compression: bool,
     append: bool,
-    least_significant_digit: Optional[int] = None,
+    reduction: _Reduction,
+    verify: Callable[[Path], None],
     chunksizes: Optional[tuple[int, ...]] = None,
 ) -> Iterator[_NcFileWriter]:
     """Open an output file that only appears under its name once it is complete.
 
-    A new file is written under a temporary name and renamed at the end. If the
-    conversion fails, it is removed, so that a later run does not skip a partial
-    file, and an existing file that was to be overwritten is kept. An existing
-    file is appended to in place.
+    A new file is written under a temporary name and renamed at the end, after it
+    has been verified. If the conversion or the verification fails, it is removed,
+    so that a later run does not skip a partial file, and an existing file that was
+    to be overwritten is kept. An existing file is appended to in place.
 
     Args:
         filename: NetCDF file to write.
@@ -514,7 +765,9 @@ def _open_output_file(
         precision: Precision of the data, or None for the one of the run.
         compression: Enable zlib compression.
         append: Append to ``filename`` if it exists.
-        least_significant_digit: Number of decimals to keep.
+        reduction: Settings for the lossy storage and the verification.
+        verify: Function that raises an exception if the file at the given path
+            is wrong. It is called if ``reduction.verify`` is set.
         chunksizes: Chunk sizes of a new file, or None for the default.
 
     Yields:
@@ -531,15 +784,18 @@ def _open_output_file(
             dimensions,
             precision,
             compression,
-            least_significant_digit,
+            reduction.least_significant_digit,
             append=appending,
             chunksizes=chunksizes,
+            significant_bits=reduction.significant_bits,
         )
         try:
             yield ncfile
         finally:
             ncfile.close()
         if not appending:
+            if reduction.verify:
+                verify(path)
             path.replace(filename)
     finally:
         if not appending:
@@ -588,14 +844,15 @@ def _convert_cross_section(variable: str, mode: str, cfg: _CrossConfig) -> None:
     sliced = None if at_surface else CROSS_SLICED_DIM[mode]
     sizes = {"z": cfg.ktot, "y": cfg.jtot, "x": cfg.itot}
     dim: dict[str, Union[range, list[int]]] = {"time": []}
-    n = 1
+    shape: tuple[int, ...] = ()
     for name in cross_dim_names(halflevel, at_surface):
         if name[0] == sliced:
             dim[name] = []
         else:
             dim[name] = range(sizes[name[0]])
-            n *= sizes[name[0]]
+            shape += (sizes[name[0]],)
 
+    raw_files: list[_RawFile] = []
     with _open_output_file(
         filename,
         cfg.grid,
@@ -604,6 +861,8 @@ def _convert_cross_section(variable: str, mode: str, cfg: _CrossConfig) -> None:
         cfg.precision,
         cfg.compression,
         append=cfg.append,
+        reduction=cfg.reduction,
+        verify=lambda path: _verify_file(path, variable, raw_files, cfg),
     ) as ncfile:
         for key, val in dim.items():
             if key != "time" and val == []:
@@ -611,6 +870,7 @@ def _convert_cross_section(variable: str, mode: str, cfg: _CrossConfig) -> None:
 
         tolerance = 0.5 * 10**cfg.iotimeprec
         t = ncfile.n_existing
+        times: list[float] = []
         for time in _output_times(cfg.start_time, cfg.end_time, cfg.sample_time):
             if not ncfile.is_new(time, tolerance):
                 continue
@@ -634,30 +894,30 @@ def _convert_cross_section(variable: str, mode: str, cfg: _CrossConfig) -> None:
                 continue
 
             for k, file in enumerate(files):
-                logger.info(
-                    "Processing %8s, time=%7i, index=%4i", variable, otime, indexes[k]
-                )
-                data = BinaryReader(cfg.grid, file).read(n)
+                target: tuple[Union[int, slice], ...]
                 if at_surface:
-                    ncfile.var[t, :, :] = data
+                    target = (t, slice(None), slice(None))
                 elif mode == "xy":
-                    ncfile.var[t, k, :, :] = data
+                    target = (t, k, slice(None), slice(None))
                 elif mode == "xz":
-                    ncfile.var[t, :, k, :] = data
+                    target = (t, slice(None), k, slice(None))
                 else:
-                    ncfile.var[t, :, :, k] = data
-            # The time comes last, so a failed read leaves it masked and a later
-            # append writes this time again.
-            ncfile.dimvar["time"][t] = time
+                    target = (t, slice(None), slice(None), k)
+                raw_files.append(_RawFile(file, [(target, shape)]))
+                times.append(float(time))
             t += 1
 
-        if t == ncfile.n_existing:
+        if not raw_files:
             if not ncfile.appending:
                 raise FileNotFoundError(
                     f"No {mode} cross-sections of {variable} between "
                     f"{cfg.start_time:g} s and {cfg.end_time:g} s"
                 )
             logger.info("No new times of %s to append to %s.", variable, filename)
+        _write_files(ncfile, raw_files, times, cfg)
+
+    if cfg.reduction.remove_raw:
+        _remove_raw_files(raw_files)
 
 
 def _cross_section_worker(args: tuple[list[str], _CrossConfig]) -> list[Path]:
@@ -709,6 +969,10 @@ def convert_cross_sections(
     overwrite: bool = False,
     output_directory: Optional[Union[str, Path]] = None,
     append: bool = False,
+    significant_bits: Optional[int] = None,
+    relative_threshold: Optional[float] = None,
+    max_mass_loss: Optional[float] = None,
+    remove_raw: bool = False,
 ) -> list[Path]:
     """Convert binary cross-sections to one NetCDF file per variable and mode.
 
@@ -716,6 +980,13 @@ def convert_cross_sections(
     ``output_directory``. A time without all its files is left out with a
     warning. A variable that fails to convert is logged and skipped, and leaves
     no new or changed file unless it is appended to.
+
+    With ``significant_bits``, ``relative_threshold``, ``max_mass_loss`` or
+    ``remove_raw``, every value of a new NetCDF file is compared with the binary
+    files, in the precision of the NetCDF file. A variable with a value that is
+    off by more than the rounding error or not finite, or with a sum that changes
+    by more than ``max_mass_loss``, counts as failed: it leaves no NetCDF file and
+    keeps its binary files.
 
     Args:
         directory: Case directory with the namelist, grid and cross-section
@@ -746,15 +1017,40 @@ def convert_cross_sections(
             are kept, also if the restart began earlier. The variable, the
             coordinates and the cross-section indices must match. A missing
             file is created.
+        significant_bits: Number of mantissa bits to keep, rounded with BitRound.
+            The largest relative error is ``2**-(significant_bits + 1)``, i.e.
+            4.9e-4 for 10. Suits tracers, whose values span many orders of
+            magnitude. None keeps all bits. Needs ``compression`` to save
+            storage.
+        relative_threshold: Set values below this fraction of the largest
+            absolute value in the NetCDF file to zero, e.g. 1e-8. The attributes
+            ``zero_threshold``, ``zero_threshold_fraction`` and
+            ``file_maximum`` record it. The binary files are read once more to
+            find the largest value.
+        max_mass_loss: Largest relative change of the sum of the values in a
+            binary file, e.g. 1e-3. The sum is not weighted with the density or
+            the cell height. It suits tracers, not variables of both signs.
+        remove_raw: Remove the binary files of a variable once its NetCDF file
+            is verified. The files stay if the NetCDF file exists already.
 
     Returns:
         NetCDF files that could not be written.
 
     Raises:
-        ValueError: If both ``append`` and ``overwrite`` are set.
+        ValueError: If both ``append`` and ``overwrite`` are set, or a setting
+            is out of range. Also if ``append`` is combined with
+            ``significant_bits``, ``relative_threshold``, ``max_mass_loss`` or
+            ``remove_raw``, or ``remove_raw`` with ``overwrite``.
     """
     if append and overwrite:
         raise ValueError("'append' and 'overwrite' cannot both be set.")
+    reduction = _Reduction(
+        significant_bits=significant_bits,
+        relative_threshold=relative_threshold,
+        max_mass_loss=max_mass_loss,
+        remove_raw=remove_raw,
+    )
+    reduction.check(append, overwrite)
 
     directory = Path(directory)
     nl = Namelist(directory / ini_file)
@@ -784,7 +1080,7 @@ def convert_cross_sections(
 
     if variables is None:
         variables = nl["cross"]["crosslist"]
-    variables_list = [str(v) for v in np.atleast_1d(variables or [])]
+    variables_list = list(dict.fromkeys(str(v) for v in np.atleast_1d(variables or [])))
     if len(variables_list) == 0:
         return []
 
@@ -811,7 +1107,9 @@ def convert_cross_sections(
         if output_directory is None
         else Path(output_directory),
         append=append,
+        reduction=reduction,
     )
+    reduction.check_bits(cfg.precision, cfg.grid)
     return _run_workers(_cross_section_worker, variables_list, cfg, nprocs)
 
 
@@ -837,7 +1135,7 @@ class _FieldConfig:
     overwrite: bool
     output_directory: Path
     append: bool
-    least_significant_digit: Optional[int] = None
+    reduction: _Reduction
 
 
 def _available_dump_times(directory: Path) -> set[int]:
@@ -851,34 +1149,6 @@ def _available_dump_times(directory: Path) -> set[int]:
         if len(suffix) == 7 and suffix.isdigit():
             available_times.add(int(suffix))
     return available_times
-
-
-def _write_field(
-    ncfile: _NcFileWriter, variable: str, otime: int, tout: int, cfg: _FieldConfig
-) -> bool:
-    """Write one dump of ``variable`` at output time ``otime`` to index ``tout``.
-
-    Returns:
-        False if the dump file does not exist.
-    """
-    try:
-        fin = BinaryReader(cfg.grid, cfg.directory / f"{variable}.{otime:07d}")
-    except FileNotFoundError as ex:
-        logger.warning("%s", ex)
-        return False
-
-    logger.info("Processing %8s, time=%7i", variable, otime)
-    # A file from an earlier version that is appended to has other chunks.
-    chunks = ncfile.var.chunking()
-    depth = FIELD_CHUNK_LEVELS if chunks == "contiguous" else chunks[1]
-    for start in range(0, cfg.kmax, depth):
-        stop = min(start + depth, cfg.kmax)
-        slab = fin.read((stop - start) * cfg.jtot * cfg.itot)
-        ncfile.var[tout, start:stop, :, :] = slab.reshape(-1, cfg.jtot, cfg.itot)
-    # The time comes last, so a failed read leaves it masked and a later
-    # append writes this time again.
-    ncfile.dimvar["time"][tout] = otime * 10**cfg.iotimeprec
-    return True
 
 
 def _convert_field(variable: str, cfg: _FieldConfig) -> None:
@@ -895,6 +1165,7 @@ def _convert_field(variable: str, cfg: _FieldConfig) -> None:
         x: range(cfg.itot),
     }
 
+    raw_files: list[_RawFile] = []
     with _open_output_file(
         filename,
         cfg.grid,
@@ -903,7 +1174,8 @@ def _convert_field(variable: str, cfg: _FieldConfig) -> None:
         cfg.precision,
         cfg.compression,
         append=cfg.append,
-        least_significant_digit=cfg.least_significant_digit,
+        reduction=cfg.reduction,
+        verify=lambda path: _verify_file(path, variable, raw_files, cfg),
         chunksizes=(
             1,
             min(FIELD_CHUNK_LEVELS, cfg.kmax),
@@ -911,10 +1183,13 @@ def _convert_field(variable: str, cfg: _FieldConfig) -> None:
             min(FIELD_CHUNK_CELLS, cfg.itot),
         ),
     ) as ncfile:
+        # A file from an earlier version that is appended to has other chunks.
+        chunks = ncfile.var.chunking()
+        depth = FIELD_CHUNK_LEVELS if chunks == "contiguous" else chunks[1]
         # Times already in an existing file, such as the restart time written
         # by the first run, are not added again.
         tolerance = 0.5 * 10**cfg.iotimeprec
-        tout = ncfile.n_existing
+        times: list[float] = []
         for time in _output_times(cfg.start_time, cfg.end_time, cfg.sample_time):
             otime = round(time / 10**cfg.iotimeprec)
             otimes = [otime]
@@ -930,13 +1205,36 @@ def _convert_field(variable: str, cfg: _FieldConfig) -> None:
                     )
 
             for dump_time in otimes:
-                if ncfile.is_new(dump_time * 10**cfg.iotimeprec, tolerance):
-                    tout += _write_field(ncfile, variable, dump_time, tout, cfg)
+                if not ncfile.is_new(dump_time * 10**cfg.iotimeprec, tolerance):
+                    continue
+                path = cfg.directory / f"{variable}.{dump_time:07d}"
+                if not path.is_file():
+                    logger.warning("Cannot find file %s", path)
+                    continue
+                tout = ncfile.n_existing + len(raw_files)
+                parts = []
+                for start in range(0, cfg.kmax, depth):
+                    stop = min(start + depth, cfg.kmax)
+                    index = (tout, slice(start, stop), slice(None), slice(None))
+                    parts.append((index, (stop - start, cfg.jtot, cfg.itot)))
+                raw_files.append(_RawFile(path, parts))
+                times.append(dump_time * 10**cfg.iotimeprec)
 
-        if tout == ncfile.n_existing:
+        if not raw_files:
             if not ncfile.appending:
                 raise FileNotFoundError(f"No dump files of {variable} found")
             logger.info("No new times of %s to append to %s.", variable, filename)
+        _write_files(ncfile, raw_files, times, cfg)
+
+    if cfg.reduction.remove_raw:
+        # MicroHH restarts from the dumps at the times with a time.<time> file.
+        _remove_raw_files(
+            [
+                file
+                for file in raw_files
+                if not (cfg.directory / f"time{file.path.suffix}").is_file()
+            ]
+        )
 
 
 def _field_worker(args: tuple[list[str], _FieldConfig]) -> list[Path]:
@@ -972,6 +1270,10 @@ def convert_3d_fields(
     output_directory: Optional[Union[str, Path]] = None,
     append: bool = False,
     least_significant_digit: Optional[int] = None,
+    significant_bits: Optional[int] = None,
+    relative_threshold: Optional[float] = None,
+    max_mass_loss: Optional[float] = None,
+    remove_raw: bool = False,
 ) -> list[Path]:
     """Convert binary 3D field dumps to one NetCDF file per variable.
 
@@ -980,6 +1282,13 @@ def convert_3d_fields(
     dump files exist. An earlier time without a dump file is left out with a
     warning. A variable that fails to convert is logged and skipped, and leaves
     no new or changed file unless it is appended to.
+
+    With ``significant_bits``, ``relative_threshold``, ``max_mass_loss`` or
+    ``remove_raw``, every value of a new NetCDF file is compared with the binary
+    files, in the precision of the NetCDF file. A variable with a value that is
+    off by more than the rounding error or not finite, or with a sum that changes
+    by more than ``max_mass_loss``, counts as failed: it leaves no NetCDF file and
+    keeps its binary files.
 
     Args:
         directory: Case directory with the namelist, grid and dump files.
@@ -1010,16 +1319,45 @@ def convert_3d_fields(
             makes the files about 2 to 3 times smaller for turbulent fields.
             The largest error is ``0.5 / 2**ceil(log2(10**digits))``, i.e.
             4.9e-4 for 3. None keeps all digits. Needs ``compression`` to
-            save storage.
+            save storage. Cannot be combined with ``significant_bits``.
+        significant_bits: Number of mantissa bits to keep, rounded with BitRound.
+            The largest relative error is ``2**-(significant_bits + 1)``, i.e.
+            4.9e-4 for 10. Suits tracers, whose values span many orders of
+            magnitude. None keeps all bits. Needs ``compression`` to save
+            storage.
+        relative_threshold: Set values below this fraction of the largest
+            absolute value in the NetCDF file to zero, e.g. 1e-8. The attributes
+            ``zero_threshold``, ``zero_threshold_fraction`` and
+            ``file_maximum`` record it. The binary files are read once more to
+            find the largest value.
+        max_mass_loss: Largest relative change of the sum of the values in a
+            binary file, e.g. 1e-3. The sum is not weighted with the density or
+            the cell height. It suits tracers, not variables of both signs.
+        remove_raw: Remove the binary files of a variable once its NetCDF file
+            is verified. Dumps at the times of a restart (with a
+            ``time.<time>`` file) are kept, because MicroHH restarts from
+            them. The files stay if the NetCDF file exists already.
 
     Returns:
         NetCDF files that could not be written.
 
     Raises:
-        ValueError: If both ``append`` and ``overwrite`` are set.
+        ValueError: If both ``append`` and ``overwrite`` are set, or a setting
+            is out of range. Also if ``append`` is combined with
+            ``significant_bits``, ``relative_threshold``, ``max_mass_loss`` or
+            ``remove_raw``, or ``remove_raw`` with ``overwrite`` or a
+            ``kmax`` below the top of the grid.
     """
     if append and overwrite:
         raise ValueError("'append' and 'overwrite' cannot both be set.")
+    reduction = _Reduction(
+        significant_bits=significant_bits,
+        least_significant_digit=least_significant_digit,
+        relative_threshold=relative_threshold,
+        max_mass_loss=max_mass_loss,
+        remove_raw=remove_raw,
+    )
+    reduction.check(append, overwrite)
 
     directory = Path(directory)
     nl = Namelist(directory / ini_file)
@@ -1033,6 +1371,10 @@ def convert_3d_fields(
     jtot = nl["grid"]["jtot"]
     ktot = nl["grid"]["ktot"]
     n_levels = ktot if kmax is None else min(kmax, ktot)
+    if remove_raw and n_levels < ktot:
+        raise ValueError(
+            f"'remove_raw' needs all {ktot} levels, but 'kmax' is {n_levels}."
+        )
 
     t_start = float(nl["time"]["starttime"] if start_time is None else start_time)
     t_end = float(nl["time"]["endtime"] if end_time is None else end_time)
@@ -1043,7 +1385,7 @@ def convert_3d_fields(
 
     if variables is None:
         variables = nl["dump"]["dumplist"]
-    variables_list = [str(v) for v in np.atleast_1d(variables or [])]
+    variables_list = list(dict.fromkeys(str(v) for v in np.atleast_1d(variables or [])))
     if len(variables_list) == 0:
         return []
 
@@ -1083,6 +1425,7 @@ def convert_3d_fields(
         if output_directory is None
         else Path(output_directory),
         append=append,
-        least_significant_digit=least_significant_digit,
+        reduction=reduction,
     )
+    reduction.check_bits(cfg.precision, cfg.grid)
     return _run_workers(_field_worker, variables_list, cfg, nprocs)
