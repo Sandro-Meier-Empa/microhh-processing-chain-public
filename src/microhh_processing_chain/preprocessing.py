@@ -1483,10 +1483,10 @@ class PreProcessing:
 
     def get_restart_str(self, endtime: int) -> str:
         """Get endtime string used for restart files."""
-        return _restart_time_str(self.case, endtime)
+        return get_restart_time_str(self.case, endtime)
 
 
-def _restart_time_str(case: init.Case, time: float) -> str:
+def get_restart_time_str(case: init.Case, time: float) -> str:
     """Return the 7-digit time string of MicroHH restart file names.
 
     Args:
@@ -1538,7 +1538,7 @@ def write_zero_restart_fields(
         FileExistsError: If a requested scalar already has a restart file.
     """
     directory = Path(case.directory)
-    timestr = _restart_time_str(case, restart_time)
+    timestr = get_restart_time_str(case, restart_time)
     slist = utils.object_to_list(case.config.get("fields", "slist", []))
 
     def present(path: Path) -> bool:
