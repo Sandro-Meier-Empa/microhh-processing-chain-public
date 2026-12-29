@@ -4,6 +4,7 @@ import ddeq
 import numpy as np
 import pytest
 import xarray as xr
+from scipy.optimize import brentq
 
 from microhh_processing_chain import wind
 
@@ -23,6 +24,53 @@ def test_calculate_u_star_with_zero_sensible_heat_flux() -> None:
     u_star = wind.calculate_u_star(2.2, 640.0, 0.1, t=290.0, e=0.0, h=0.0)
 
     assert u_star == pytest.approx(0.4 * 2.2 / np.log(640.0 / 0.1), rel=1e-6)
+
+
+def test_virtual_heat_flux_is_kinematic() -> None:
+    # 100 W m-2 is 0.081 K m s-1; a moisture flux adds 0.61 T E / rho.
+    assert wind.calculate_virtual_turbulent_heat_flux(100.0, 0.0, t=290.0) == (
+        pytest.approx(100.0 / (1.225 * 1003.5))
+    )
+    assert wind.calculate_virtual_turbulent_heat_flux(0.0, 1e-4, t=290.0) == (
+        pytest.approx(0.61 * 290.0 * 1e-4 / 1.225)
+    )
+
+
+@pytest.mark.parametrize(
+    ("wind_speed", "z0", "heat_flux"),
+    [(5.0, 0.01, 100.0), (1.0, 0.05, 250.0), (5.0, 0.01, -20.0)],
+)
+def test_calculate_u_star_with_heat_flux_matches_similarity_theory(
+    wind_speed: float, z0: float, heat_flux: float
+) -> None:
+    # Regression: the heat flux was divided by the temperature, which made the
+    # Obukhov length 290 times too long and removed the stability correction.
+    z, t, kappa = 10.0, 290.0, 0.4
+
+    def residual(u_star: float) -> float:
+        """Wind at z minus the target, with the equations written out."""
+        l_mo = -(u_star**3) * t / (kappa * 9.81 * heat_flux / (1.225 * 1003.5))
+        if l_mo < 0:
+            phi_m = (1 + 3.6 * abs(z / l_mo) ** (2 / 3)) ** -0.5
+            psi_m = 3 * np.log((1 + 1 / phi_m) / 2)
+        else:
+            psi_m = -4.8 * z / l_mo
+        return u_star / kappa * (np.log(z / z0) - psi_m) - wind_speed
+
+    neutral = kappa * wind_speed / np.log(z / z0)
+    expected = brentq(residual, 0.8 * neutral, 3.0 * neutral)
+
+    u_star = wind.calculate_u_star(wind_speed, z, z0, t=t, e=0.0, h=heat_flux)
+
+    assert u_star == pytest.approx(expected, rel=1e-6)
+    # The correction matters: without it u* is the neutral value.
+    assert abs(u_star - neutral) > 0.05 * neutral
+
+
+def test_calculate_u_star_without_solution_raises() -> None:
+    # 1 m s-1 under -30 W m-2: the stable correction exceeds the wind.
+    with pytest.raises(ValueError, match="No friction velocity"):
+        wind.calculate_u_star(1.0, 10.0, 0.01, t=290.0, e=0.0, h=-30.0)
 
 
 def test_monin_obukhov_length_is_infinite_without_heat_flux() -> None:

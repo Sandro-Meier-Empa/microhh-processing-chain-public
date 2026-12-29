@@ -763,21 +763,21 @@ def get_wind_profile(
 def calculate_virtual_turbulent_heat_flux(
     h: float, e: float, t: float, rho: float = 1.225, cp: float = 1003.5
 ) -> float:
-    """Calculate the virtual turbulent heat flux from sensible heat flux H.
+    """Calculate the kinematic virtual heat flux from the sensible heat flux.
 
-    According to: https://doi.org/10.1175/1520-0469(2003)060%3C2372:OTMAVO%3E2.0.CO;2
+    The flux is ``w'theta_v' = H / (rho cp) + 0.61 T E / rho``.
 
     Args:
-        h: Sensible heat flux [W/m^2].
-        e: Water vapor flux [kg/s].
+        h: Sensible heat flux [W m-2].
+        e: Water vapor flux [kg m-2 s-1].
         t: Absolute temperature [K].
-        rho: Density of air.
-        cp: Specific heat capacity of air at constant pressure [J/(kg*K)].
+        rho: Density of air [kg m-3].
+        cp: Specific heat capacity of air at constant pressure [J kg-1 K-1].
 
     Returns:
-        float: Virtual turbulent heat flux [K m/s].
+        float: Virtual turbulent heat flux [K m s-1].
     """
-    return (1 / t) * (1 / rho) * ((h / cp) + 0.61 * e)
+    return (h / cp + 0.61 * t * e) / rho
 
 
 def calculate_monin_obukhov_length(
@@ -947,15 +947,26 @@ def calculate_u_star(
         h_turb: Turbulent sensible heat flux.
         u_star_initial: Initial guess of u*. If not provided, it is
             calculated assuming neutrally stable conditions.
+
+    Raises:
+        ValueError: If no u* gives ``wind_speed`` at ``z``. A weak wind under
+            a downward heat flux has no solution: the stability correction
+            then exceeds the wind for every u*.
     """
     if u_star_initial is None:
         u_star_initial = calculate_u_star_stable(wind_speed, z, z0, kappa=0.4)
 
-    u_star_solution = fsolve(
-        solve_wind_profile,
-        u_star_initial,
-        args=(wind_speed, z, z0, t, e, h, h_turb),
+    args = (wind_speed, z, z0, t, e, h, h_turb)
+    u_star_solution, _, status, _ = fsolve(
+        solve_wind_profile, u_star_initial, args=args, full_output=True
     )
+    residual = float(np.abs(solve_wind_profile(u_star_solution, *args)).max())
+    if status != 1 or residual > 1e-6 * max(1.0, abs(wind_speed)):
+        raise ValueError(
+            f"No friction velocity gives a wind speed of {wind_speed} m/s at "
+            f"{z} m for z0={z0} m, h={h}, h_turb={h_turb}: the closest "
+            f"profile is off by {residual:.3g} m/s."
+        )
     return u_star_solution[0]
 
 
