@@ -1042,10 +1042,7 @@ class PostProcessing:
 
         sigma = np.fmax(parameters["sigma_x"].values, parameters["sigma_y"].values)
         # 4 sigma rule; a 3D source on a single grid cell spans that cell.
-        cell_size = max(
-            self.case.config["grid"]["xsize"] / self.case.config["grid"]["itot"],
-            self.case.config["grid"]["ysize"] / self.case.config["grid"]["jtot"],
-        )
+        cell_size = max(self.case.grid_spacing())
         source_diameter = np.where(np.isnan(sigma), cell_size, 4 * sigma)
 
         data = {
@@ -1335,11 +1332,7 @@ class PostProcessing:
         jtot = self.case.config["grid"]["jtot"]
         ktot = self.case.config["grid"]["ktot"]
 
-        xsize = self.case.config["grid"]["xsize"]
-        ysize = self.case.config["grid"]["ysize"]
-
-        dx = xsize / itot
-        dy = ysize / jtot
+        dx, dy = self.case.grid_spacing()
 
         scalars = np.atleast_1d(self.case.config["source"]["sourcelist"])
 
