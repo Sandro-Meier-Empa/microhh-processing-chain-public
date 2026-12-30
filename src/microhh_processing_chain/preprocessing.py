@@ -1533,9 +1533,9 @@ class PreProcessing:
         sigma_z: Optional[Sequence[float]] = None,
         loadtime: Optional[int] = None,
         overwrite: bool = False,
-        footprint: Optional[Sequence[int]] = None,
+        cells: Optional[Sequence[Sequence[int]]] = None,
     ) -> None:
-        """Write 3D emission fields of tracer point sources and switch to them.
+        """Write 3D emission fields of tracer sources and switch to them.
 
         Writes the fields in the configured binary precision with
         :func:`emissions.create_3d_emission` and updates the ``[source]`` group
@@ -1550,14 +1550,17 @@ class PreProcessing:
             strengths: Constant emission of each source [kg s-1], or a
                 dataset from :func:`sources.create_strength_profiles` with
                 ``to_unit="kg/s"``.
-            sigma_x: Standard deviation of each Gaussian blob in x [m]. Without
-                sigmas every source emits into a single grid cell.
-            sigma_y: Standard deviation of each Gaussian blob in y [m].
-            sigma_z: Standard deviation of each Gaussian blob in z [m].
+            sigma_x: Width of each Gaussian blob in x [m], sqrt(2) times its
+                standard deviation. Without sigmas every source emits into a box
+                of grid cells.
+            sigma_y: Width of each Gaussian blob in y [m], sqrt(2) times its
+                standard deviation.
+            sigma_z: Width of each Gaussian blob in z [m], sqrt(2) times its
+                standard deviation.
             loadtime: Interval between time-dependent emission fields [s].
             overwrite: Replace existing emission files of the tracers.
-            footprint: Cells per side of each source without sigmas. By default,
-                one cell.
+            cells: Number of cells in x, y and z of each source without sigmas,
+                e.g. ``[(2, 2, 3)]``. By default, one cell.
         """
         dtype = (
             np.float64 if self.binary_precision is None else self.binary_precision.type
@@ -1575,7 +1578,7 @@ class PreProcessing:
             loadtime=loadtime,
             dtype=dtype,
             overwrite=overwrite,
-            footprint=footprint,
+            cells=cells,
         )
         self.case.modify_ini(settings)
 

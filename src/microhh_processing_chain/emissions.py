@@ -1,4 +1,4 @@
-"""Build MicroHH 3D emission input (``swsource=3d``) for tracer point sources.
+"""Build MicroHH 3D emission input (``swsource=3d``) for sources of tracers.
 
 With ``[source] swsource=3d`` MicroHH adds the field in
 ``<tracer>_emission.<time>`` to the tendency of ``<tracer>``. The field holds
@@ -6,9 +6,13 @@ the lowest ``[source] ktot`` levels and is in [kg kg-1 s-1]. With
 ``[source] swtimedep`` MicroHH loads the fields at every multiple of
 ``[source] loadtime`` and interpolates linearly between them (``source_3d.cxx``).
 
-The source shapes are made with :class:`microhhpy.chem.Emission_input`, which
-normalises them with the base-state density, so the density here must be the
-one MicroHH computes from the initial profiles.
+A source is a Gaussian blob, made with :class:`microhhpy.chem.Emission_input`,
+or a box of grid cells. Both are normalised with the base-state density, so the
+density here must be the one MicroHH computes from the initial profiles.
+
+The blob has the shape MicroHH gives its own Gaussian sources
+(``source_gaussian.cxx``), ``exp(-(x - x0)^2 / sigma_x^2)`` and likewise in y and z.
+There is no factor 1/2, so ``sigma_*`` is sqrt(2) times the standard deviation.
 """
 
 import logging
@@ -69,15 +73,15 @@ def create_3d_emission(
     loadtime: Optional[int] = None,
     dtype: FloatType = np.float64,
     overwrite: bool = False,
-    footprint: Optional[Sequence[int]] = None,
+    cells: Optional[Sequence[Sequence[int]]] = None,
 ) -> dict[str, dict[str, object]]:
-    """Write the 3D emission fields of point sources of passive tracers.
+    """Write the 3D emission fields of sources of passive tracers.
 
-    Every source is a Gaussian blob, or a single grid cell or square of cells
-    (``footprint``) when no ``sigma_*`` is given. Each source emits exactly its
-    strength, also on a stretched vertical grid. Load times with identical
-    strengths share one file through hard links, so a release that switches on and
-    off needs only a few files.
+    Every source is a Gaussian blob, or a box of grid cells (``cells``) when no
+    ``sigma_*`` is given. Each source emits exactly its strength, also on a
+    stretched vertical grid. Load times with identical strengths share one file
+    through hard links, so a release that switches on and off needs only a few
+    files.
     The fields are made for one tracer at a time and stored as sparse files, in
     which rows without emission take no space.
 
@@ -95,16 +99,23 @@ def create_3d_emission(
             per source, or a dataset with ``strength(source, time)`` and the
             model time ``time_sec(time)`` [s], as returned by
             :func:`sources.create_strength_profiles` with ``to_unit="kg/s"``.
-        sigma_x: Standard deviation of each Gaussian blob in x [m].
-        sigma_y: Standard deviation of each Gaussian blob in y [m].
-        sigma_z: Standard deviation of each Gaussian blob in z [m].
+        sigma_x: Width of each Gaussian blob in x [m], sqrt(2) times its
+            standard deviation.
+        sigma_y: Width of each Gaussian blob in y [m], sqrt(2) times its
+            standard deviation.
+        sigma_z: Width of each Gaussian blob in z [m], sqrt(2) times its
+            standard deviation.
         loadtime: Interval between the emission fields [s]. Required when the
             strengths change in time; None writes one constant field.
         dtype: Floating-point precision of the MicroHH build.
         overwrite: Replace existing emission and metadata files of the tracers.
-        footprint: Cells per side of each source without ``sigma_*``, e.g. ``[1, 2]``
-            for one cell and for 2 x 2 cells on one level. The cells nearest to the
-            position share the emission equally. By default, one cell.
+        cells: Number of cells in x, y and z of each source without ``sigma_*``,
+            e.g. ``[(1, 1, 1), (1, 5, 1), (2, 2, 3)]`` for three sources. By
+            default, one cell. The box is made of the cells whose middle is
+            nearest to the position, and moved into the domain at its edges, so
+            a box of several levels near the ground starts at the lowest level.
+            Every m3 of a box emits the same [kg m-3 s-1]: a thick level emits
+            more than a thin one.
 
     Returns:
         ``{"source": {...}}`` settings for :meth:`init.Case.modify_ini`. They
@@ -113,46 +124,29 @@ def create_3d_emission(
     Raises:
         ValueError: If the inputs have inconsistent lengths, a strength
             changes in time without ``loadtime``, the strength units are not
-            [kg s-1], a source lies outside the domain, or ``footprint`` is
-            combined with ``sigma_*``.
+            [kg s-1], a source lies outside the domain, or ``cells`` is not
+            three whole numbers per source, larger than the grid or combined
+            with ``sigma_*``.
         FileExistsError: If emission or metadata files exist and
             ``overwrite`` is False.
     """
-    tracers = [str(tracer) for tracer in tracers]
-    nsources = len(tracers)
-    positions = {
-        name: _per_source(name, values, nsources)
-        for name, values in (("x0", x0), ("y0", y0), ("z0", z0))
-    }
-    sigmas = _sigmas(sigma_x, sigma_y, sigma_z, nsources)
-    if sigmas is not None and footprint is not None:
-        raise ValueError("Give either 'footprint' or the sigma values, not both.")
-    sides = np.ones(nsources) if footprint is None else np.asarray(footprint)
-    sides = _per_source("footprint", cast(Sequence[float], sides), nsources)
-    if np.any(sides < 1) or np.any(sides != np.round(sides)):
-        raise ValueError("The footprint has to be a whole number of cells, 1 or more.")
-    times, profiles = _strength_profiles(strengths, nsources)
-
-    if loadtime is None:
-        if not np.allclose(profiles, profiles[:, :1]):
-            raise ValueError(
-                "The strengths change in time; set 'loadtime' to write "
-                "time-dependent emission fields."
-            )
-        load_times = np.array([0])
-        load_strengths = profiles[:, :1]
-    else:
-        if loadtime <= 0:
-            raise ValueError("'loadtime' must be a positive number of seconds.")
-        load_times = _load_times(case, loadtime)
-        load_strengths = np.array(
-            [np.interp(load_times, times, profile) for profile in profiles]
-        )
-        _warn_on_smearing(case, times, profiles, load_times, load_strengths)
+    source_input = _source_input(
+        case,
+        tracers,
+        (x0, y0, z0),
+        strengths,
+        (sigma_x, sigma_y, sigma_z),
+        loadtime,
+        cells,
+    )
+    tracers = source_input.tracers
+    load_times = source_input.load_times
+    load_strengths = source_input.load_strengths
 
     grid = _emission_grid(case)
-    _check_positions(grid, positions)
-    ktot = _emission_levels(grid, positions["z0"], sigmas)
+    _check_positions(grid, source_input.positions)
+    boxes = _source_boxes(grid, source_input)
+    ktot = _emission_levels(grid, source_input, boxes)
 
     directory = Path(case.directory)
     metadata_path = sources.source_3d_file_path(case)
@@ -161,10 +155,7 @@ def create_3d_emission(
     iotimeprec = case.config.get("time", "iotimeprec", 0) or 0
     for tracer in dict.fromkeys(tracers):
         members = [i for i, name in enumerate(tracers) if name == tracer]
-        shapes = [
-            _source_shape(grid, i, positions, sigmas, int(sides[i]), ktot)
-            for i in members
-        ]
+        shapes = [_source_shape(grid, i, source_input, boxes, ktot) for i in members]
         written: dict[tuple[float, ...], Path] = {}
         for t, time in enumerate(load_times):
             path = directory / f"{tracer}_emission.{int(time / 10**iotimeprec):07d}"
@@ -185,9 +176,7 @@ def create_3d_emission(
             directory,
         )
 
-    _write_metadata(
-        metadata_path, tracers, positions, sigmas, load_times, load_strengths
-    )
+    _write_metadata(metadata_path, grid, source_input, boxes)
 
     settings: dict[str, object] = {
         **dict.fromkeys(_GAUSSIAN_ONLY_KEYS),
@@ -198,6 +187,71 @@ def create_3d_emission(
         "loadtime": loadtime,
     }
     return {"source": settings}
+
+
+def write_source_metadata(
+    case: init.Case,
+    tracers: Sequence[str],
+    x0: Sequence[float],
+    y0: Sequence[float],
+    z0: Sequence[float],
+    strengths: Union[xr.Dataset, Sequence[float]],
+    sigma_x: Optional[Sequence[float]] = None,
+    sigma_y: Optional[Sequence[float]] = None,
+    sigma_z: Optional[Sequence[float]] = None,
+    loadtime: Optional[int] = None,
+    overwrite: bool = False,
+    cells: Optional[Sequence[Sequence[int]]] = None,
+) -> Path:
+    """Write only the metadata file of 3D sources, without emission fields.
+
+    For a case whose emission fields exist already or are written by other code.
+    :func:`create_3d_emission` writes this file itself. The fields are not
+    compared with the description.
+
+    Args:
+        case: :class:`init.Case` as for :func:`create_3d_emission`.
+        tracers: Tracer emitted by each source.
+        x0: x-position of each source in the LES frame [m].
+        y0: y-position of each source in the LES frame [m].
+        z0: Height of each source [m].
+        strengths: Emission of each source [kg s-1], constant or as a dataset.
+        sigma_x: Width of each Gaussian blob in x [m], sqrt(2) times its
+            standard deviation.
+        sigma_y: Width of each Gaussian blob in y [m], sqrt(2) times its
+            standard deviation.
+        sigma_z: Width of each Gaussian blob in z [m], sqrt(2) times its
+            standard deviation.
+        loadtime: Interval between the emission fields [s], or None for
+            constant emission.
+        overwrite: Replace an existing metadata file.
+        cells: Number of cells in x, y and z of each source without ``sigma_*``.
+            By default, one cell.
+
+    Returns:
+        Path of the file, :func:`sources.source_3d_file_path`.
+
+    Raises:
+        ValueError: If the input is invalid, as for :func:`create_3d_emission`.
+        FileExistsError: If the file exists and ``overwrite`` is False.
+    """
+    source_input = _source_input(
+        case,
+        tracers,
+        (x0, y0, z0),
+        strengths,
+        (sigma_x, sigma_y, sigma_z),
+        loadtime,
+        cells,
+    )
+    grid = _emission_grid(case)
+    _check_positions(grid, source_input.positions)
+    boxes = _source_boxes(grid, source_input)
+
+    path = sources.source_3d_file_path(case)
+    _prepare_output(Path(case.directory), [], path, overwrite)
+    _write_metadata(path, grid, source_input, boxes)
+    return path
 
 
 def reference_density(case: init.Case) -> np.ndarray:
@@ -243,6 +297,99 @@ def reference_density(case: init.Case) -> np.ndarray:
     return np.asarray(base_state["rho"], dtype=float)
 
 
+@dataclass(frozen=True)
+class _SourceInput:
+    """Checked description of the sources of a case.
+
+    Attributes:
+        tracers: Tracer emitted by each source.
+        positions: ``x0``, ``y0`` and ``z0`` of the sources [m].
+        sigmas: ``sigma_x``, ``sigma_y`` and ``sigma_z`` of the Gaussian blobs
+            [m], or None for sources on boxes of cells.
+        cells: Number of cells in x, y and z as ``(source, 3)``, or None for
+            Gaussian blobs.
+        load_times: Times of the emission fields [s].
+        load_strengths: Emission at these times [kg s-1] as ``(source, time)``.
+    """
+
+    tracers: list[str]
+    positions: dict[str, np.ndarray]
+    sigmas: Optional[dict[str, np.ndarray]]
+    cells: Optional[np.ndarray]
+    load_times: np.ndarray
+    load_strengths: np.ndarray
+
+
+def _source_input(
+    case: init.Case,
+    tracers: Sequence[str],
+    position: tuple[Sequence[float], Sequence[float], Sequence[float]],
+    strengths: Union[xr.Dataset, Sequence[float]],
+    sigma: tuple[
+        Optional[Sequence[float]], Optional[Sequence[float]], Optional[Sequence[float]]
+    ],
+    loadtime: Optional[int],
+    cells: Optional[Sequence[Sequence[int]]],
+) -> _SourceInput:
+    """Check the arguments of :func:`create_3d_emission` that describe sources."""
+    names = [str(tracer) for tracer in tracers]
+    nsources = len(names)
+    positions = {
+        name: _per_source(name, values, nsources)
+        for name, values in zip(("x0", "y0", "z0"), position)
+    }
+    sigmas = _sigmas(*sigma, nsources)
+    if sigmas is not None and cells is not None:
+        raise ValueError("Give either 'cells' or the sigma values, not both.")
+    times, profiles = _strength_profiles(strengths, nsources)
+
+    if loadtime is None:
+        if not np.allclose(profiles, profiles[:, :1]):
+            raise ValueError(
+                "The strengths change in time; set 'loadtime' to write "
+                "time-dependent emission fields."
+            )
+        load_times = np.array([0])
+        load_strengths = profiles[:, :1]
+    else:
+        if loadtime <= 0:
+            raise ValueError("'loadtime' must be a positive number of seconds.")
+        load_times = _load_times(case, loadtime)
+        load_strengths = np.array(
+            [np.interp(load_times, times, profile) for profile in profiles]
+        )
+        _warn_on_smearing(case, times, profiles, load_times, load_strengths)
+
+    return _SourceInput(
+        tracers=names,
+        positions=positions,
+        sigmas=sigmas,
+        cells=_cells(cells, nsources) if sigmas is None else None,
+        load_times=load_times,
+        load_strengths=load_strengths,
+    )
+
+
+def _cells(cells: Optional[Sequence[Sequence[int]]], nsources: int) -> np.ndarray:
+    """Return the number of cells in x, y and z of each source, by default one."""
+    if cells is None:
+        return np.ones((nsources, 3), dtype=int)
+    try:
+        array = np.asarray(cells, dtype=float)
+    except (TypeError, ValueError) as error:
+        raise ValueError(
+            "'cells' needs the number of cells in x, y and z of every source."
+        ) from error
+    if array.shape != (nsources, 3):
+        raise ValueError(
+            "'cells' needs the number of cells in x, y and z of every source, i.e. "
+            f"the shape ({nsources}, 3), but has the shape {array.shape}."
+        )
+    if not np.all((array >= 1) & (array == np.round(array))):
+        raise ValueError("'cells' has to hold whole numbers, 1 or more.")
+    return array.astype(int)
+
+
 def _per_source(name: str, values: Sequence[float], nsources: int) -> np.ndarray:
     """Return one float per source, or raise if the length does not match."""
     array = np.atleast_1d(np.asarray(values, dtype=float))
@@ -257,7 +404,7 @@ def _sigmas(
     sigma_z: Optional[Sequence[float]],
     nsources: int,
 ) -> Optional[dict[str, np.ndarray]]:
-    """Return the blob widths, or None for single-cell sources."""
+    """Return the blob widths, or None for sources on boxes of cells."""
     given = [sigma is not None for sigma in (sigma_x, sigma_y, sigma_z)]
     if not any(given):
         return None
@@ -384,6 +531,7 @@ class _EmissionGrid:
         y: Cell centres in the y-direction [m].
         z: Full levels [m].
         dz: Thickness of the levels [m].
+        edges: Cell edges in x, y and z [m], one more than there are cells.
         rho: Base-state density on the full levels [kg m-3].
         size: Domain size in x, y and z [m].
     """
@@ -392,6 +540,7 @@ class _EmissionGrid:
     y: np.ndarray
     z: np.ndarray
     dz: np.ndarray
+    edges: tuple[np.ndarray, np.ndarray, np.ndarray]
     rho: np.ndarray
     size: tuple[float, float, float]
 
@@ -411,6 +560,11 @@ def _emission_grid(case: init.Case) -> _EmissionGrid:
         y=(np.arange(jtot) + 0.5) * ysize / jtot,
         z=np.asarray(grid["z"], dtype=float),
         dz=np.asarray(grid["dz"], dtype=float),
+        edges=(
+            np.arange(itot + 1) * xsize / itot,
+            np.arange(jtot + 1) * ysize / jtot,
+            np.asarray(grid["zh"], dtype=float),
+        ),
         rho=reference_density(case),
         size=(xsize, ysize, zsize),
     )
@@ -427,8 +581,47 @@ def _check_positions(grid: _EmissionGrid, positions: dict[str, np.ndarray]) -> N
             )
 
 
+def _source_boxes(
+    grid: _EmissionGrid, source_input: _SourceInput
+) -> list[tuple[slice, slice, slice]]:
+    """Return the cells in x, y and z of every source, empty for Gaussian blobs.
+
+    Raises:
+        ValueError: If a source has more cells than the grid.
+    """
+    if source_input.cells is None:
+        return []
+    axes = (("x", grid.x), ("y", grid.y), ("z", grid.z))
+    boxes = []
+    for source, counts in enumerate(source_input.cells):
+        ranges = [
+            _nearest_cells(
+                axis, float(source_input.positions[f"{axis}0"][source]), centres, count
+            )
+            for (axis, centres), count in zip(axes, counts.tolist())
+        ]
+        boxes.append((ranges[0], ranges[1], ranges[2]))
+    return boxes
+
+
+def _nearest_cells(
+    axis: str, position: float, centres: np.ndarray, count: int
+) -> slice:
+    """Return the ``count`` neighbouring cells whose middle is nearest a position."""
+    if count > centres.size:
+        raise ValueError(
+            f"A source of {count} cells in {axis} is larger than the grid "
+            f"({centres.size} cells)."
+        )
+    middles = 0.5 * (centres[: centres.size - count + 1] + centres[count - 1 :])
+    first = int(np.abs(middles - position).argmin())
+    return slice(first, first + count)
+
+
 def _emission_levels(
-    grid: _EmissionGrid, z0: np.ndarray, sigmas: Optional[dict[str, np.ndarray]]
+    grid: _EmissionGrid,
+    source_input: _SourceInput,
+    boxes: list[tuple[slice, slice, slice]],
 ) -> int:
     """Return the number of levels up to the highest one with emission.
 
@@ -438,11 +631,13 @@ def _emission_levels(
     Raises:
         ValueError: If a Gaussian blob lies between two levels.
     """
-    if sigmas is None:
-        return max(int(np.abs(grid.z - height).argmin()) for height in z0) + 1
+    if source_input.sigmas is None:
+        return max(levels.stop for _, _, levels in boxes)
 
     highest = 0
-    for i, (height, sigma_z) in enumerate(zip(z0, sigmas["sigma_z"])):
+    for i, (height, sigma_z) in enumerate(
+        zip(source_input.positions["z0"], source_input.sigmas["sigma_z"])
+    ):
         levels = np.flatnonzero(
             (grid.z > height - 4 * sigma_z) & (grid.z < height + 4 * sigma_z)
         )
@@ -460,9 +655,8 @@ def _no_emission_message(source: int) -> str:
 def _source_shape(
     grid: _EmissionGrid,
     source: int,
-    positions: dict[str, np.ndarray],
-    sigmas: Optional[dict[str, np.ndarray]],
-    side: int,
+    source_input: _SourceInput,
+    boxes: list[tuple[slice, slice, slice]],
     ktot: int,
 ) -> np.ndarray:
     """Return the emission field of one source for 1 kg s-1 [kg kg-1 s-1].
@@ -470,58 +664,54 @@ def _source_shape(
     Args:
         grid: Grid and base state.
         source: Index of the source.
-        positions: ``x0``, ``y0`` and ``z0`` of all sources [m].
-        sigmas: Widths of all Gaussian blobs [m], or None for sources on cells.
-        side: Cells per side of a source on cells.
+        source_input: Description of all sources.
+        boxes: Cells of all sources, or empty for Gaussian blobs.
         ktot: Number of levels of the field.
 
     Returns:
         Array ``(ktot, jtot, itot)``.
     """
+    sigmas = source_input.sigmas
+    if sigmas is None:
+        box = boxes[source]
+        volume = np.prod([high - low for low, high in _box_bounds(grid, box)])
+        columns, rows, levels = box
+        shape = np.zeros((ktot, grid.y.size, grid.x.size))
+        shape[levels, rows, columns] = 1.0 / (volume * grid.rho[levels, None, None])
+        return shape
+
     emission = microhhpy.chem.Emission_input(
         ["s"], [0], grid.x, grid.y, grid.z[:ktot], grid.dz[:ktot], grid.rho[:ktot]
     )
-    x0, y0, z0 = (float(positions[name][source]) for name in ("x0", "y0", "z0"))
-    if sigmas is None:
-        for y_cell in _footprint_cells(y0, grid.y, side):
-            for x_cell in _footprint_cells(x0, grid.x, side):
-                emission.add_point(
-                    field="s",
-                    strength=1.0 / side**2,
-                    time=0,
-                    x0=x_cell,
-                    y0=y_cell,
-                    z0=z0,
-                    sw_vmr=False,
-                )
-    else:
-        emission.add_gaussian(
-            field="s",
-            strength=1.0,
-            time=0,
-            x0=x0,
-            y0=y0,
-            z0=z0,
-            sigma_x=sigmas["sigma_x"][source],
-            sigma_y=sigmas["sigma_y"][source],
-            sigma_z=sigmas["sigma_z"][source],
-            sw_vmr=False,
-        )
+    x0, y0, z0 = (
+        float(source_input.positions[name][source]) for name in ("x0", "y0", "z0")
+    )
+    emission.add_gaussian(
+        field="s",
+        strength=1.0,
+        time=0,
+        x0=x0,
+        y0=y0,
+        z0=z0,
+        sigma_x=sigmas["sigma_x"][source],
+        sigma_y=sigmas["sigma_y"][source],
+        sigma_z=sigmas["sigma_z"][source],
+        sw_vmr=False,
+    )
     shape = np.asarray(emission.data["s"][0])
     if not np.all(np.isfinite(shape)) or not shape.any():
         raise ValueError(_no_emission_message(source))
     return shape
 
 
-def _footprint_cells(position: float, centres: np.ndarray, side: int) -> np.ndarray:
-    """Return the centres of the ``side`` neighbouring cells around a position [m]."""
-    if side > centres.size:
-        raise ValueError(
-            f"A footprint of {side} cells is wider than the domain ({centres.size})."
-        )
-    middles = 0.5 * (centres[: centres.size - side + 1] + centres[side - 1 :])
-    first = int(np.abs(middles - position).argmin())
-    return centres[first : first + side]
+def _box_bounds(
+    grid: _EmissionGrid, box: tuple[slice, slice, slice]
+) -> list[tuple[float, float]]:
+    """Return the lower and upper edge of a box in x, y and z [m]."""
+    return [
+        (float(edges[cells.start]), float(edges[cells.stop]))
+        for edges, cells in zip(grid.edges, box)
+    ]
 
 
 def _write_sparse(path: Path, field: np.ndarray) -> None:
@@ -545,32 +735,53 @@ def _link_or_copy(source: Path, target: Path) -> None:
 
 def _write_metadata(
     path: Path,
-    tracers: list[str],
-    positions: dict[str, np.ndarray],
-    sigmas: Optional[dict[str, np.ndarray]],
-    load_times: np.ndarray,
-    load_strengths: np.ndarray,
+    grid: _EmissionGrid,
+    source_input: _SourceInput,
+    boxes: list[tuple[slice, slice, slice]],
 ) -> None:
-    """Write the source description read by post-processing."""
-    nsources = len(tracers)
-    widths = sigmas or {
+    """Write the source description read by post-processing.
+
+    A Gaussian blob is described by ``sigma_*``. A box of cells has NaN there,
+    and ``cells_*`` and ``bounds_*`` instead: the bounds are the edges of the
+    cells that emit, which can differ from the given position.
+    """
+    nsources = len(source_input.tracers)
+    widths = source_input.sigmas or {
         name: np.full(nsources, np.nan) for name in ("sigma_x", "sigma_y", "sigma_z")
     }
     metres = {"units": "m"}
-    data = {
-        "tracer": ("source", np.array(tracers, dtype=object)),
-        "source_x0": ("source", positions["x0"], metres),
-        "source_y0": ("source", positions["y0"], metres),
-        "source_z0": ("source", positions["z0"], metres),
-        **{name: ("source", values, metres) for name, values in widths.items()},
-        "strength": (
-            ("source", "time_source"),
-            load_strengths,
-            {"units": "kg s-1", "long_name": "emission at the load times"},
-        ),
-    }
-    coords = {
-        "source": np.arange(nsources),
-        "time_source": ("time_source", load_times, {"units": "s"}),
-    }
-    xr.Dataset(data, coords=coords).to_netcdf(path)
+    dataset = xr.Dataset(
+        {
+            "tracer": ("source", np.array(source_input.tracers, dtype=object)),
+            "source_x0": ("source", source_input.positions["x0"], metres),
+            "source_y0": ("source", source_input.positions["y0"], metres),
+            "source_z0": ("source", source_input.positions["z0"], metres),
+            **{name: ("source", values, metres) for name, values in widths.items()},
+            "strength": (
+                ("source", "time_source"),
+                source_input.load_strengths,
+                {"units": "kg s-1", "long_name": "emission at the load times"},
+            ),
+        },
+        coords={
+            "source": np.arange(nsources),
+            "time_source": ("time_source", source_input.load_times, {"units": "s"}),
+        },
+    )
+    if source_input.cells is not None:
+        bounds = np.array([_box_bounds(grid, box) for box in boxes])
+        for i, axis in enumerate("xyz"):
+            dataset[f"cells_{axis}"] = (
+                "source",
+                source_input.cells[:, i],
+                {"long_name": f"number of cells in {axis} in which the source emits"},
+            )
+            dataset[f"bounds_{axis}"] = (
+                ("source", "bounds"),
+                bounds[:, i],
+                {
+                    "units": "m",
+                    "long_name": f"lower and upper edge of the source in {axis}",
+                },
+            )
+    dataset.to_netcdf(path)
