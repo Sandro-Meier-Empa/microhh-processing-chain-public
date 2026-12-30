@@ -5,7 +5,10 @@ import shutil
 import zipfile
 from pathlib import Path
 
+import numpy as np
 import pytest
+import xarray as xr
+from conftest import LibraryCaseFactory
 
 import microhh_processing_chain.initialisation as init
 from microhh_processing_chain import postprocessing as post
@@ -186,3 +189,23 @@ def test_unzip_keeps_archive_by_default(tmp_path: Path) -> None:
     pp.unzip_binary_files()
 
     assert (pp.case.directory / "binary_files.zip").is_file()
+
+
+def test_files_without_attributes_get_units_when_opened(
+    make_library_case: LibraryCaseFactory,
+) -> None:
+    """Files converted before the metadata existed are described on opening."""
+    case = make_library_case()
+    for variable in ("ch4_valve_1m", "u", "p"):
+        dims = ("time", "z", "y", "xh" if variable == "u" else "x")
+        xr.Dataset(
+            {variable: (dims, np.zeros((1, 2, 2, 2), dtype="float32"))}
+        ).to_netcdf(case.directory / f"{variable}.nc")
+    pp = post.PostProcessing(case)
+
+    tracer = pp.open_3d_prognostic_variable("ch4_valve_1m")["ch4_valve_1m"]
+    assert tracer.attrs["units"] == "kg kg-1"
+    assert tracer.attrs["long_name"] == "ch4_valve_1m mass mixing ratio"
+    assert pp.open_3d_prognostic_variable("u")["u"].attrs["units"] == "m s-1"
+    # MicroHH stores the pressure divided by the density.
+    assert pp.open_3d_prognostic_variable("p")["p"].attrs["units"] == "m2 s-2"

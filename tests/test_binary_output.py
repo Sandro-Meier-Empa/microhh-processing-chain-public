@@ -964,3 +964,132 @@ def test_invalid_reduction_settings_raise(
         binary_output.convert_3d_fields(tmp_path, "test.ini", variables="th", **options)
 
     assert len(list(tmp_path.glob("th.0*"))) == 2
+
+
+def _describe(variable: str, mode: Optional[str]) -> binary_output.OutputMetadata:
+    """Describe a file as the metadata of a case would; picklable for the workers."""
+    return binary_output.OutputMetadata(
+        global_attrs={"case_id": "test.case", "output": mode or "3d", "ktot": KTOT},
+        variable_attrs={"units": "K", "long_name": f"{variable} of the test"},
+        coordinate_attrs={"z": {"long_name": "Full level height"}, "absent": {}},
+        history="converter 1.0",
+    )
+
+
+@pytest.mark.parametrize("nprocs", [1, 2])
+def test_convert_3d_fields_writes_metadata(tmp_path: Path, nprocs: int) -> None:
+    _write_case(tmp_path)
+    fields = _write_fields(tmp_path, ("u", "th"), (0, 60), seed=40)
+
+    failed = binary_output.convert_3d_fields(
+        tmp_path, "test.ini", precision="double", nprocs=nprocs, describe=_describe
+    )
+
+    assert failed == []
+    with xr.open_dataset(tmp_path / "th.nc", decode_times=False) as ds:
+        assert ds.attrs == {
+            "case_id": "test.case",
+            "output": "3d",
+            "ktot": KTOT,
+            "history": "converter 1.0; converted times 0 to 60 s",
+        }
+        assert ds["th"].attrs == {"units": "K", "long_name": "th of the test"}
+        assert ds["z"].attrs == {"units": "m", "long_name": "Full level height"}
+        assert ds["time"].attrs["units"] == "seconds since start"
+        np.testing.assert_allclose(
+            ds["th"][1], fields["th", 60].reshape(KTOT, JTOT, ITOT)
+        )
+
+
+def test_convert_cross_sections_writes_metadata(tmp_path: Path) -> None:
+    _write_case(tmp_path)
+    for time in (0, 60):
+        np.full(JTOT * ITOT, float(time)).tofile(
+            tmp_path / f"ch4_path.xy.000.{time:07d}"
+        )
+
+    binary_output.convert_cross_sections(
+        tmp_path, "test.ini", variables=["ch4_path"], describe=_describe
+    )
+
+    with xr.open_dataset(tmp_path / "ch4_path.xy.nc", decode_times=False) as ds:
+        assert ds.attrs["output"] == "xy"
+        assert ds["ch4_path"].attrs["long_name"] == "ch4_path of the test"
+        assert list(ds.data_vars) == ["ch4_path"]
+
+
+def test_conversion_without_describe_writes_no_metadata(tmp_path: Path) -> None:
+    _write_case(tmp_path)
+    _write_fields(tmp_path, ("th",), (0, 60), seed=41)
+
+    binary_output.convert_3d_fields(tmp_path, "test.ini", variables=["th"])
+
+    with xr.open_dataset(tmp_path / "th.nc", decode_times=False) as ds:
+        assert ds.attrs == {}
+        assert ds["th"].attrs == {}
+
+
+def test_append_adds_a_history_line(tmp_path: Path) -> None:
+    _write_case(tmp_path, endtime=60)
+    fields = _write_fields(tmp_path, ("th",), (0, 60), seed=42)
+    convert = {"variables": ["th"], "precision": "double", "describe": _describe}
+    binary_output.convert_3d_fields(tmp_path, "test.ini", **convert)
+
+    fields.update(_write_fields(tmp_path, ("th",), (120,), seed=43))
+    _restart_case(tmp_path, starttime=60, endtime=120)
+    for _ in range(2):
+        # The second time, nothing is new and the file is left as it is.
+        failed = binary_output.convert_3d_fields(
+            tmp_path, "test.ini", append=True, **convert
+        )
+        assert failed == []
+
+    with xr.open_dataset(tmp_path / "th.nc", decode_times=False) as ds:
+        assert ds.attrs["history"].splitlines() == [
+            "converter 1.0; converted times 0 to 60 s",
+            "converter 1.0; appended times 120 to 120 s",
+        ]
+        assert ds["th"].attrs["units"] == "K"
+        for t, time in enumerate((0, 60, 120)):
+            np.testing.assert_allclose(
+                ds["th"][t], fields["th", time].reshape(KTOT, JTOT, ITOT)
+            )
+
+
+def test_metadata_is_verified_with_the_data(tmp_path: Path) -> None:
+    """The lossy storage keeps its own attributes next to the metadata."""
+    _write_case(tmp_path)
+    _write_tracer(tmp_path)
+
+    failed = binary_output.convert_3d_fields(
+        tmp_path,
+        "test.ini",
+        variables=["th"],
+        significant_bits=10,
+        relative_threshold=1e-8,
+        describe=_describe,
+    )
+
+    assert failed == []
+    with xr.open_dataset(tmp_path / "th.nc", decode_times=False) as ds:
+        assert ds["th"].attrs["units"] == "K"
+        assert ds["th"].attrs["zero_threshold_fraction"] == 1e-8
+        assert ds.attrs["case_id"] == "test.case"
+
+
+def test_failing_describe_is_reported(tmp_path: Path) -> None:
+    _write_case(tmp_path)
+    _write_fields(tmp_path, ("th",), (0, 60), seed=44)
+
+    failed = binary_output.convert_3d_fields(
+        tmp_path, "test.ini", variables=["th"], describe=_failing_describe
+    )
+
+    assert failed == [tmp_path / "th.nc"]
+    assert not (tmp_path / "th.nc").exists()
+
+
+def _failing_describe(
+    variable: str, mode: Optional[str]
+) -> binary_output.OutputMetadata:
+    raise RuntimeError(f"no metadata for {variable} ({mode})")

@@ -16,16 +16,38 @@ from microhh_processing_chain import postprocessing as post
 ITOT, JTOT, KTOT = 4, 3, 2
 
 
-def _make_case(directory: Path, starttime: int = 0, endtime: int = 60) -> init.Case:
+SOURCE_GROUP = [
+    "[source]",
+    "swsource=gaussian",
+    "sourcelist=ch4",
+    "source_x0=20",
+    "source_y0=30",
+    "source_z0=5",
+    "sigma_x=2",
+    "sigma_y=3",
+    "sigma_z=1",
+    "strength=0.5",
+    "swvmr=0",
+    "",
+]
+
+
+def _make_case(
+    directory: Path, starttime: int = 0, endtime: int = 60, source: bool = False
+) -> init.Case:
     """Write a case with a namelist, a grid and dumps of th at 0 and 60 s."""
     directory.mkdir(parents=True)
     (directory / "test.ini").write_text(
         "\n".join(
             [
+                *(SOURCE_GROUP if source else []),
                 "[grid]",
                 f"itot={ITOT}",
                 f"jtot={JTOT}",
                 f"ktot={KTOT}",
+                "xsize=40",
+                "ysize=60",
+                "zsize=100",
                 "",
                 "[time]",
                 f"starttime={starttime}",
@@ -312,3 +334,81 @@ def test_submit_output_conversion_passes_dependency(
     assert job.job_id == 456
     assert "--dependency=afterok:123" in commands[-1]
     assert commands[-1][-1] == str(job.path)
+
+
+def test_main_writes_self_describing_files(tmp_path: Path) -> None:
+    case = _make_case(tmp_path / "test.described", source=True)
+    (case.directory / "run_microhh_77.out").write_text(
+        "Microhh git-hash: 2.0.2-611-gc5cbdea5-dirty\nSimulation mode: run\n"
+    )
+
+    assert convert_output.main(["--directory", str(case.directory)]) == 0
+
+    with xr.open_dataset(case.directory / "ch4_path.xy.nc", decode_times=False) as ds:
+        # The tracer and nothing else: no wind and no sources.
+        assert list(ds.data_vars) == ["ch4_path"]
+        assert set(ds.coords) == {"time", "y", "x"}
+        assert ds["ch4_path"].attrs["units"] == "kg m-2"
+        assert ds["ch4_path"].attrs["tracer"] == "ch4"
+        assert ds["ch4_path"].attrs["gas"] == "CH4"
+        assert ds["time"].attrs["units"] == "seconds since start"
+        assert ds.attrs["case_id"] == "test.described"
+        assert ds.attrs["model_version"] == "2.0.2-611-gc5cbdea5-dirty"
+        assert ds.attrs["slurm_job_ids"] == "77"
+        assert ds.attrs["output_type"] == "cross-section xy"
+        assert ds.attrs["sources_file"] == "test_sources.nc"
+        assert ds.attrs["ini"] == (case.directory / "test.ini").read_text()
+        assert "converted times 0 to 60 s" in ds.attrs["history"]
+        column_attrs = dict(ds.attrs)
+    with xr.open_dataset(case.directory / "th.nc", decode_times=False) as ds:
+        assert ds["th"].attrs["units"] == "K"
+        assert ds.attrs["output_type"] == "3d"
+        assert "tracer" not in ds["th"].attrs
+
+    with xr.open_dataset(case.directory / "test_sources.nc") as ds:
+        assert ds["source"].values.tolist() == [0]
+        assert ds["tracer"].values.tolist() == ["ch4"]
+        assert ds["emission_rate"].values.tolist() == [0.5]
+        assert ds.attrs["output_type"] == "sources"
+        # The files of one case are joined by the case and the tracer.
+        for key in ("case_id", "model_version", "ini_sha256"):
+            assert ds.attrs[key] == column_attrs[key]
+
+
+def test_sources_file_is_kept_unless_overwritten(tmp_path: Path) -> None:
+    case = _make_case(tmp_path / "test.sources", source=True)
+    sources_file = case.directory / "test_sources.nc"
+
+    assert convert_output.write_sources_file(case) == []
+    kept = sources_file.read_bytes()
+    ini = case.directory / "test.ini"
+    ini.write_text(ini.read_text().replace("strength=0.5", "strength=2"))
+    case = init.read_case(case.directory)
+
+    assert convert_output.write_sources_file(case) == []
+    assert sources_file.read_bytes() == kept
+    assert convert_output.write_sources_file(case, overwrite=True) == []
+    with xr.open_dataset(sources_file) as ds:
+        assert ds["emission_rate"].values.tolist() == [2.0]
+
+    other = tmp_path / "elsewhere"
+    assert convert_output.write_sources_file(case, other) == []
+    assert (other / "test_sources.nc").is_file()
+
+
+def test_case_without_sources_gets_no_sources_file(tmp_path: Path) -> None:
+    case = _make_case(tmp_path / "test.plain")
+    assert convert_output.main(["--directory", str(case.directory)]) == 0
+    assert not (case.directory / "test_sources.nc").exists()
+    with xr.open_dataset(case.directory / "ch4_path.xy.nc", decode_times=False) as ds:
+        assert "sources_file" not in ds.attrs
+
+
+def test_main_fails_if_the_sources_cannot_be_described(tmp_path: Path) -> None:
+    case = _make_case(tmp_path / "test.broken", source=True)
+    ini = case.directory / "test.ini"
+    # A 3D source needs its metadata file, which is missing here.
+    ini.write_text(ini.read_text().replace("swsource=gaussian", "swsource=3d"))
+
+    assert convert_output.main(["--directory", str(case.directory)]) == 1
+    assert not (case.directory / "test_sources.nc").exists()

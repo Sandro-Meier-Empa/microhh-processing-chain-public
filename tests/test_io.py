@@ -6,6 +6,7 @@ import netCDF4
 import numpy as np
 import pytest
 import xarray as xr
+from conftest import LIBRARY_SNAPSHOTS, LibraryCaseFactory, write_statistics
 
 import microhh_processing_chain.initialisation as init
 from microhh_processing_chain import binary_output, io
@@ -216,3 +217,49 @@ def test_open_initial_cond_with_soil_levels(tmp_path: Path, soil: bool) -> None:
     tree.close()
     with netCDF4.Dataset(path, "a") as ds:
         ds.title = "changed"
+
+
+def test_statistics_profiles_span_a_restarted_run(
+    make_library_case: LibraryCaseFactory,
+) -> None:
+    """A restart rewrites starttime; the profiles of earlier legs are kept."""
+    first = np.arange(0.0, 301.0, 60.0)
+    second = np.arange(300.0, 601.0, 60.0)
+    case = make_library_case(starttime=300, statistics=((0, first), (300, second)))
+    assert case.statistics_file_path.name == "lib.default.0000300.nc"
+
+    profiles = io.open_statistics_profiles(case)
+
+    np.testing.assert_array_equal(profiles["time"], LIBRARY_SNAPSHOTS)
+    # u = z + t / 100 at the level z = 1.5 m.
+    np.testing.assert_allclose(
+        profiles["u"].sel(z=1.5), 1.5 + LIBRARY_SNAPSHOTS / 100.0, atol=1e-5
+    )
+
+
+def test_statistics_profiles_keep_the_later_leg_at_a_shared_time(
+    make_library_case: LibraryCaseFactory,
+) -> None:
+    case = make_library_case(statistics=())
+    write_statistics(case.directory / "lib.default.0000000.nc", np.array([0.0, 60.0]))
+    write_statistics(
+        case.directory / "lib.default.0000060.nc",
+        np.array([60.0, 120.0]),
+        u_offset=5.0,
+    )
+    assert [path.name for path in io.statistics_file_paths(case)] == [
+        "lib.default.0000000.nc",
+        "lib.default.0000060.nc",
+    ]
+    profiles = io.open_statistics_profiles(case)
+    assert profiles["time"].values.tolist() == [0.0, 60.0, 120.0]
+    lowest = profiles["u"].isel(z=0).values
+    assert np.allclose(lowest, [0.5, 0.5 + 0.6 + 5.0, 0.5 + 1.2 + 5.0])
+
+
+def test_statistics_profiles_name_the_missing_files(
+    make_library_case: LibraryCaseFactory,
+) -> None:
+    case = make_library_case(statistics=())
+    with pytest.raises(FileNotFoundError, match=r"lib\.default\.\*\.nc"):
+        io.open_statistics_profiles(case)

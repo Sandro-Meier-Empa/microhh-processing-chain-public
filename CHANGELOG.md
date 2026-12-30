@@ -2,17 +2,67 @@
 
 ## 2026-12-30
 
+### Added
+
+- The NetCDF files written from the binary output describe themselves. The variable
+  has `units` and `long_name`, and a tracer its `tracer`, `gas` and `molar_mass`. The
+  global attributes hold the case and its grid, the MicroHH version of every run log,
+  the version and commit of this package, the `.ini` file as text, checksums of the
+  input files and a `history` line per write. `PostProcessing.create_2d_output()`,
+  `create_3d_output()`, `convert_output` and `submit_output_conversion()` write them;
+  `binary_output.convert_cross_sections()` and `convert_3d_fields()` take them as
+  `describe`. The files hold no date and no host name, so the same conversion gives
+  the same attributes.
+- `metadata` module: `CaseMetadata.from_case()` collects the attributes of a case,
+  `variable_attrs()` gives the units and names of MicroHH variables, and
+  `stamp_file()` writes the attributes into a NetCDF file that exists already.
+- `convert_output` writes `<name>_sources.nc` for a case with sources. An existing
+  file is kept unless `--overwrite` is set.
+- `sources.source_table()` returns all a case tells about its sources: tracer,
+  position, extent, line lengths, `swvmr` and the emission rate [kg s-1], along
+  `time_source` if the strength or the position changes in time. Also
+  `sources.has_sources()`, `sources_file_path()` and `tracer_gas()`.
+- `emissions.create_3d_emission()` and `PreProcessing.create_3d_emission()` take
+  `cells`, the number of cells in x, y and z of each source without `sigma_*`, e.g.
+  `[(1, 5, 1), (2, 2, 3)]`. Every m$^3$ of such a box emits the same. The source files
+  hold the cells and the edges of the box as `cells_*` and `bounds_*` [m].
+- `emissions.write_source_metadata()` writes `<name>_source_3d.nc` alone, for emission
+  fields that exist already or come from other code.
+
+### Changed
+
+- `cells` replaces `footprint` in `create_3d_emission()`: `footprint=[2]` becomes
+  `cells=[(2, 2, 1)]`.
+- Variables opened with `PostProcessing.open_3d_prognostic_variable()` keep the
+  attributes of their file. Files without attributes get the names of MicroHH, e.g.
+  `U velocity` instead of `zonal wind component`.
+
 ### Removed
 
+- `PostProcessing.create_sources_dataset()`. `ddeq.models.microhh.read_sources()` builds the
+  sources dataset of `ddeq` from `<name>_sources.nc` and the `lat` and `lon` of the
+  sources, and adds `label`, `diameter` and `strength`. Write the file with
+  `convert_output` or `convert_output.write_sources_file()`; it holds
+  `sources.source_table()` and the global attributes above.
+- `export` module with `export_plume_column()`. The converted files are the product:
+  a tracer file holds the tracer only, the sources are in `<name>_sources.nc`, and the
+  wind is in its own files (`u.xy.nc`, `<tracer>_ueff.xy.nc`, the statistics). The
+  files of a case are joined by `case_id` and the tracer name. Columns integrated
+  from 3D fields and `column_below_altitude` are no longer written;
+  `plume.compute_total_slant_column()` remains.
 - `wind.get_wind_profile()` no longer takes `stability_criterion`, see below.
 
 ### Fixed
 
+- The pressure `p` opened with `PostProcessing.open_3d_prognostic_variable()` had the
+  units `Pa`. MicroHH stores the pressure divided by the density [m2 s-2].
 - `wind.get_wind_profile()` left out the stability correction near neutral, so the wind
   jumped with the friction velocity. `wind.calculate_u_star()` then raised a
   `ValueError` for some ordinary wind speeds, such as 5 m s-1 at 10 m with 100 W m-2
   over a roughness length of 0.1 m. The correction now always applies and goes to
   zero at neutral. Friction velocities and wind profiles near neutral change.
+- The documentation called `sigma_*` of a Gaussian source its standard deviation. As in
+  MicroHH, it is $\sqrt{2}$ times the standard deviation. Results do not change.
 
 ## 2026-12-29
 
