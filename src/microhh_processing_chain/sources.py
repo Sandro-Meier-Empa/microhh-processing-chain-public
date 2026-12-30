@@ -11,6 +11,7 @@ import xarray as xr
 
 import microhh_processing_chain.initialisation as init
 import microhh_processing_chain.io as io
+from microhh_processing_chain.constants import GAS_MOLAR_MASS
 from microhh_processing_chain.enums import Stability
 
 logger = logging.getLogger(__name__)
@@ -26,6 +27,38 @@ _GAUSSIAN_KEYS = (
     "sigma_z",
 )
 _LINE_KEYS = ("line_x", "line_y", "line_z")
+# Description of a 3D source on a box of cells.
+_BOX_KEYS = ("cells_x", "cells_y", "cells_z", "bounds_x", "bounds_y", "bounds_z")
+
+
+def has_sources(case: init.Case) -> bool:
+    """Return whether the case emits tracers (``[source] swsource`` is not ``0``)."""
+    return str(case.config.get("source", "swsource", "0")).strip() != "0"
+
+
+def sources_file_path(case: init.Case) -> Path:
+    """Return the path of the sources file of a case.
+
+    The file describes every source of the case and is written by
+    :func:`convert_output.write_sources_file`.
+    """
+    return Path(case.directory, f"{case.name}_sources.nc")
+
+
+def tracer_gas(tracer: str) -> Optional[str]:
+    """Return the gas of a tracer, e.g. ``"CH4"`` for ``"ch4_valve_1m"``.
+
+    Args:
+        tracer: Name of the MicroHH scalar.
+
+    Returns:
+        The tracer name, or its part before the first underscore, in upper
+        case if it is a key of :data:`constants.GAS_MOLAR_MASS`. None otherwise.
+    """
+    for candidate in (tracer.lower(), tracer.lower().split("_")[0]):
+        if candidate in GAS_MOLAR_MASS:
+            return candidate.upper()
+    return None
 
 
 def is_3d_source(case: init.Case) -> bool:
@@ -62,7 +95,7 @@ def source_parameters(case: init.Case) -> xr.Dataset:
     Gaussian sources are read from the ``[source]`` group, where MicroHH
     broadcasts a single value to every source. 3D sources
     (``swsource=3d``) are read from :func:`source_3d_file_path`; a source on a
-    single grid cell has a NaN ``sigma_*``.
+    box of grid cells has a NaN ``sigma_*``.
 
     Args:
         case: :class:`init.Case` whose sources are described.
@@ -95,16 +128,7 @@ def source_parameters(case: init.Case) -> xr.Dataset:
     nsources = sourcelist.size
 
     def per_source(key: str, values: object) -> np.ndarray:
-        # MicroHH broadcasts a single value to every source (source.cxx).
-        array = np.atleast_1d(np.asarray(values))
-        if array.size == 1:
-            return np.repeat(array, nsources)
-        if array.size != nsources:
-            raise ValueError(
-                f"'[source] {key}' has {array.size} values but sourcelist has "
-                f"{nsources} entries."
-            )
-        return array
+        return _per_source(key, values, nsources)
 
     data = {
         "sourcelist": ("source", sourcelist),
@@ -122,6 +146,204 @@ def source_parameters(case: init.Case) -> xr.Dataset:
         ),
     }
     return xr.Dataset(data, coords={"source": np.arange(nsources)})
+
+
+def _per_source(key: str, values: object, nsources: int) -> np.ndarray:
+    """Return one value of ``[source] key`` per source.
+
+    MicroHH broadcasts a single value to every source (``source_gaussian.cxx``).
+
+    Raises:
+        ValueError: If there is neither one value nor one value per source.
+    """
+    array = np.atleast_1d(np.asarray(values))
+    if array.size == 1:
+        return np.repeat(array, nsources)
+    if array.size != nsources:
+        raise ValueError(
+            f"'[source] {key}' has {array.size} values but sourcelist has "
+            f"{nsources} entries."
+        )
+    return array
+
+
+def source_table(case: init.Case) -> xr.Dataset:
+    """Return everything the case tells about its sources.
+
+    Works for Gaussian sources, constant or time-dependent in strength and
+    position, and for 3D sources (``swsource=3d``). Line sources, sources that
+    emit a volume mixing ratio and several sources of one tracer are described
+    like any other source.
+
+    Args:
+        case: :class:`init.Case` whose sources are described.
+
+    Returns:
+        Dataset along ``source``, the index of the source in the ``[source]``
+        lists, with:
+
+        - ``tracer``: name of the scalar the source emits;
+        - ``source_x0``, ``source_y0``, ``source_z0`` [m]: emission point in the
+          frame of the model, whose origin is the lower left edge of the domain;
+        - ``sigma_x``, ``sigma_y``, ``sigma_z`` [m]: widths of the Gaussian shape,
+          sqrt(2) times its standard deviations, NaN for a 3D source on a box of
+          grid cells;
+        - ``line_x``, ``line_y``, ``line_z`` [m]: lengths of a line source;
+        - ``swvmr``: 1 if MicroHH takes the strength in kmol s-1 and the scalar
+          is a volume mixing ratio, 0 for kg s-1 and a mass mixing ratio;
+        - ``emission_rate`` [kg s-1];
+        - ``cells_x``, ``cells_y``, ``cells_z``: number of cells of a 3D source
+          on a box of grid cells;
+        - ``bounds_x``, ``bounds_y``, ``bounds_z`` [m]: lower and upper edge of
+          this box, along ``bounds``.
+
+        The last two are left out for Gaussian sources, and for 3D sources whose
+        metadata file was written before it held them. The number of cells of
+        such a source is not known; it need not be one.
+
+        A time-dependent emission rate or position has the further dimension
+        ``time_source`` [s], the model times between which MicroHH
+        interpolates linearly.
+
+    Raises:
+        ValueError: If a ``[source]`` list has neither one value nor one value
+            per source, or the initial-condition file lacks the ``/timedep``
+            variables of a time-dependent source.
+        FileNotFoundError: If the metadata file of a 3D source is missing.
+    """
+    parameters = source_parameters(case)
+    nsources = parameters.sizes["source"]
+    tracers = parameters["sourcelist"].values.astype(str)
+    swvmr = parameters["swvmr"].values.astype(bool)
+    metres = {"units": "m"}
+
+    table = xr.Dataset(coords={"source": parameters["source"].values})
+    table["source"].attrs = {"long_name": "Index of the source in the [source] lists"}
+    table["tracer"] = ("source", tracers.astype(object))
+    for key in (*_GAUSSIAN_KEYS, *_LINE_KEYS):
+        table[key] = ("source", parameters[key].values.astype(float), metres)
+    table["swvmr"] = (
+        "source",
+        swvmr.astype("int8"),
+        {"long_name": "1 if the source emits a volume mixing ratio, 0 for mass"},
+    )
+
+    rate_attrs = {"units": "kg s-1", "long_name": "Emission rate"}
+    is_3d = is_3d_source(case)
+    timedep: Optional[xr.Dataset] = None
+    if is_3d:
+        meta = _open_source_3d(case)
+        for key in _BOX_KEYS:
+            if key in meta:
+                table[key] = meta[key].variable
+        strength = meta["strength"].transpose("source", "time_source")
+        if strength.sizes["time_source"] > 1:
+            times = meta["time_source"].values.astype(float)
+            table["emission_rate"] = (
+                ("source", "time_source"),
+                strength.values.astype(float),
+                rate_attrs,
+            )
+            table = table.assign_coords(time_source=("time_source", times))
+        else:
+            table["emission_rate"] = (
+                "source",
+                strength.values[:, 0].astype(float),
+                rate_attrs,
+            )
+    else:
+        moves = case.config_bool("source", "swtimedep_location", False)
+        varies = case.config_bool("source", "swtimedep_strength", False)
+        if moves or varies:
+            timedep = _open_timedep(case)
+        # MicroHH takes the strength of a swvmr source in kmol s-1.
+        to_kg = np.array(
+            [
+                ucat.convert_mass_per_time_unit(
+                    1.0, "kmol/s", "kg/s", gas_mass=tracer_gas(tracer) or tracer
+                )
+                if vmr
+                else 1.0
+                for tracer, vmr in zip(tracers, swvmr)
+            ]
+        )
+        if timedep is not None and varies:
+            series = _timedep_series(case, timedep, "source_strength", nsources)
+            table["emission_rate"] = (
+                ("source", "time_source"),
+                series * to_kg[:, None],
+                rate_attrs,
+            )
+        else:
+            strength = _per_source(
+                "strength", case.config["source"]["strength"], nsources
+            )
+            table["emission_rate"] = (
+                "source",
+                strength.astype(float) * to_kg,
+                rate_attrs,
+            )
+        if timedep is not None and moves:
+            for axis in "xyz":
+                key = f"source_{axis}0"
+                table[key] = (
+                    ("source", "time_source"),
+                    _timedep_series(case, timedep, key, nsources),
+                    metres,
+                )
+        if timedep is not None:
+            times = timedep["time_source"].values.astype(float)
+            table = table.assign_coords(time_source=("time_source", times))
+
+    if "time_source" in table.coords:
+        table["time_source"].attrs = {
+            "units": "s",
+            "long_name": "Model time between which MicroHH interpolates linearly",
+        }
+    for axis in "xyz":
+        table[f"source_{axis}0"].attrs["description"] = (
+            f"{axis} position in MicroHH grid"
+        )
+    return table
+
+
+def _open_timedep(case: init.Case) -> xr.Dataset:
+    """Load the ``/timedep`` group of the initial-condition file of a case.
+
+    Raises:
+        ValueError: If the file has no ``/timedep`` group with ``time_source``.
+    """
+    path = case.initial_conditions_file_path
+    try:
+        with xr.open_dataset(path, group="timedep", decode_times=False) as dataset:
+            timedep = dataset.load()
+    except OSError as error:
+        raise ValueError(
+            f"'{path}' has no '/timedep' group, which a time-dependent source "
+            "('[source] swtimedep_strength' or 'swtimedep_location') requires."
+        ) from error
+    if "time_source" not in timedep.variables:
+        raise ValueError(f"'{path}' /timedep lacks 'time_source'.")
+    return timedep
+
+
+def _timedep_series(
+    case: init.Case, timedep: xr.Dataset, name: str, nsources: int
+) -> np.ndarray:
+    """Return ``/timedep <name>_<n>`` of every source as ``(source, time_source)``.
+
+    Raises:
+        ValueError: If the variable of a source is missing.
+    """
+    series = []
+    for index in range(nsources):
+        variable = f"{name}_{index}"
+        if variable not in timedep:
+            raise ValueError(
+                f"'{case.initial_conditions_file_path}' /timedep lacks '{variable}'."
+            )
+        series.append(np.asarray(timedep[variable].values, dtype=float))
+    return np.stack(series)
 
 
 def get_source_strength(
@@ -582,5 +804,9 @@ __all__ = [
     "briggs_momentum_rise",
     "create_strength_profiles",
     "get_source_strength",
+    "has_sources",
     "seconds_from_midnight",
+    "source_table",
+    "sources_file_path",
+    "tracer_gas",
 ]
