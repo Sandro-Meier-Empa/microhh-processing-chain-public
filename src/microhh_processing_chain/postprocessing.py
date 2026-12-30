@@ -23,10 +23,10 @@ from tqdm.auto import tqdm
 
 import microhh_processing_chain.initialisation as init
 import microhh_processing_chain.io as io
+import microhh_processing_chain.metadata as metadata
 import microhh_processing_chain.sources as src
 import microhh_processing_chain.thermodynamics as thermodynamics
 from microhh_processing_chain import binary_output
-from microhh_processing_chain.constants import GAS_MOLAR_MASS
 from microhh_processing_chain.enums import Precision
 
 logger = logging.getLogger(__name__)
@@ -428,6 +428,9 @@ class PostProcessing:
     ) -> list[Path]:
         """Create 3D netCDF files for the variables specified.
 
+        Every file gets the units of its variable and the description of the
+        case, the model and this package of :mod:`metadata`.
+
         Args:
             variables:
                 Modelled variables which should be processed.
@@ -473,6 +476,7 @@ class PostProcessing:
             overwrite=overwrite,
             output_directory=output_directory,
             append=append,
+            describe=metadata.CaseMetadata.from_case(self.case).describe,
         )
 
     def create_2d_output(
@@ -492,6 +496,9 @@ class PostProcessing:
         append: bool = False,
     ) -> list[Path]:
         """Create cross-section netCDF files for the variables specified.
+
+        Every file gets the units of its variable and the description of the
+        case, the model and this package of :mod:`metadata`.
 
         Args:
             variables:
@@ -550,6 +557,7 @@ class PostProcessing:
             overwrite=overwrite,
             output_directory=output_directory,
             append=append,
+            describe=metadata.CaseMetadata.from_case(self.case).describe,
         )
 
     def archive_case_on_store(
@@ -813,47 +821,29 @@ class PostProcessing:
         return data
 
     def _nc_assign_names_and_attributes(self, data: xr.Dataset) -> xr.Dataset:
-        """Assign long_name and unit attributes to variables in a .nc file.
+        """Assign ``long_name`` and ``units`` to variables that lack them.
 
-        FIXME: Check if swvmr is in ini file
+        Files converted with :meth:`create_3d_output` have these attributes
+        already. For older files, they are taken from
+        :func:`metadata.variable_attrs`.
 
         Args:
             data:
                 MicroHH dataset to which the attributes and units should be assigned.
         """
-        if src.is_3d_source(self.case):
-            swvmr = False
-        else:
-            swvmr = all(self.case.config_bool_list("source", "swvmr"))
+        tracer_units, gas_units = metadata.scalar_units(self.case)
+        scalars = np.atleast_1d(self.case.config.get("fields", "slist", []))
+        known = {*metadata.FIELDS, *tracer_units, *(str(name) for name in scalars)}
 
-        if swvmr:
-            unit = "mol mol-1"
-            prefix = "volume"
-        else:
-            unit = "kg kg-1"
-            prefix = "mass"
-
-        variables = {
-            var: (f"{var} {prefix} mixing ratio", unit) for var in GAS_MOLAR_MASS
-        }
-        variables.update(
-            {
-                "th": ("potential temperature", "K"),
-                "thl": ("liquid water potential temperature", "K"),
-                "qt": ("total water mixing ratio", "kg kg-1"),
-                "u": ("zonal wind component", "m s-1"),
-                "v": ("meridional wind component", "m s-1"),
-                "w": ("vertical wind component", "m s-1"),
-                "p": ("air pressure", "Pa"),
-            }
-        )
-
-        # Assign attributes to variables
         for var in data.variables:
-            var_name = str(var).lower()
-            if var_name in variables:
-                long_name, unit = variables[var_name]
-                data[var].attrs.update({"long_name": long_name, "units": unit})
+            name = str(var)
+            if name not in known and src.tracer_gas(name) is None:
+                continue
+            attrs = metadata.variable_attrs(
+                name, tracer_units, gas_units, tuple(str(s) for s in scalars)
+            )
+            for key, value in attrs.items():
+                data[var].attrs.setdefault(key, value)
 
         return data
 
@@ -1003,87 +993,6 @@ class PostProcessing:
                 return dim_name
 
         return None
-
-    def create_sources_dataset(
-        self,
-        lat: Union[list, np.ndarray],
-        lon: Union[list, np.ndarray],
-        source_names: Optional[Union[list, np.ndarray]] = None,
-        source_labels: Optional[Union[list, np.ndarray]] = None,
-    ) -> xr.Dataset:
-        """Create a sources dataset used for the plume detection and in 'ddeq'.
-
-        Args:
-            lat:
-                List of latitudes for the locations of a source.
-            lon:
-                List of longitudes for the locations of a source.
-            source_names:
-                List of names of the sources. Should not contain any special
-                characters. If not specified, the sources will be numbered
-                starting with source1 etc.
-            source_labels:
-                List of names of the sources used for plotting.
-                If not specified, the sources will be numbered
-                starting with source1 etc.
-
-        Returns:
-            Dataset with source information.
-        """
-        parameters = src.source_parameters(self.case)
-        nr_sources = parameters.sizes["source"]
-
-        source_names = (
-            source_names
-            or source_labels
-            or [f"source{i + 1}" for i in range(nr_sources)]
-        )
-        source_labels = source_labels or source_names
-
-        sigma = np.fmax(parameters["sigma_x"].values, parameters["sigma_y"].values)
-        # 4 sigma rule; a 3D source on a single grid cell spans that cell.
-        cell_size = max(self.case.grid_spacing())
-        source_diameter = np.where(np.isnan(sigma), cell_size, 4 * sigma)
-
-        data = {
-            "lon": (["source"], np.atleast_1d(np.array(lon, dtype=float))),
-            "lat": (["source"], np.atleast_1d(np.array(lat, dtype=float))),
-            "source_x0": (["source"], parameters["source_x0"].values),
-            "source_y0": (["source"], parameters["source_y0"].values),
-            "source_z0": (["source"], parameters["source_z0"].values),
-            "label": (
-                ["source"],
-                np.atleast_1d(np.array(source_labels, dtype=object)),
-            ),
-            "diameter": (
-                ["source"],
-                np.atleast_1d(np.array(source_diameter, dtype=float)),
-            ),
-            "strength": (
-                ["source"],
-                np.atleast_1d(
-                    np.array(
-                        src.get_source_strength(self.case, to_unit="kg/h"), dtype=float
-                    )
-                ),
-            ),
-        }
-
-        coords = {"source": np.array(source_names, dtype=object)}
-
-        sources = xr.Dataset(data, coords=coords)
-        sources.lon.attrs["units"] = "longitude of source"
-        sources.lat.attrs["units"] = "latitude of source"
-        sources.diameter.attrs["units"] = "m"
-        sources.strength.attrs["units"] = "kg h-1"
-
-        for dim in ["x", "y", "z"]:
-            sources[f"source_{dim}0"].attrs["units"] = "m"
-            sources[f"source_{dim}0"].attrs["description"] = (
-                f"{dim} position in MicroHH grid"
-            )
-
-        return sources
 
     def _broadcast_coords_to_2d_grid(
         self, data: xr.Dataset, coord_names: tuple[str, str]

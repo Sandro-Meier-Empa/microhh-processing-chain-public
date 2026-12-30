@@ -43,7 +43,7 @@ import struct
 import sys
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional, TypeVar, Union
 
@@ -70,6 +70,71 @@ FIELD_CHUNK_LEVELS = 32
 FIELD_CHUNK_CELLS = 256
 
 _ConfigT = TypeVar("_ConfigT")
+
+AttrValue = Union[str, int, float]
+
+
+@dataclass(frozen=True)
+class OutputMetadata:
+    """Attributes written to a NetCDF file of MicroHH output.
+
+    :mod:`microhh_processing_chain.metadata` builds them for a case.
+
+    Attributes:
+        global_attrs: Global attributes of the file.
+        variable_attrs: Attributes of the data variable, e.g. ``units``.
+        coordinate_attrs: Attributes of the coordinate variables by name.
+            Coordinates that the file does not have are left out.
+        history: Line added to the global ``history`` attribute at every
+            write, without a date, so that the same conversion gives the same
+            file. Empty adds no line.
+    """
+
+    global_attrs: dict[str, AttrValue] = field(default_factory=dict)
+    variable_attrs: dict[str, AttrValue] = field(default_factory=dict)
+    coordinate_attrs: dict[str, dict[str, AttrValue]] = field(default_factory=dict)
+    history: str = ""
+
+
+# Returns the metadata of the file of a variable and a cross-section mode (None
+# for a 3D field). It is sent to the worker processes, so it has to be picklable.
+DescribeOutput = Callable[[str, Optional[str]], OutputMetadata]
+
+
+def write_metadata(
+    dataset: netCDF4.Dataset,
+    variable: Optional[str],
+    metadata: OutputMetadata,
+    history_detail: str = "",
+) -> None:
+    """Write the attributes of ``metadata`` to an open NetCDF file.
+
+    Existing attributes of the same name are replaced. The ``history`` line is
+    added below the lines that the file holds already.
+
+    Args:
+        dataset: NetCDF file opened for writing.
+        variable: Data variable that gets ``metadata.variable_attrs``, or None
+            for none.
+        metadata: Attributes to write.
+        history_detail: Text added to the ``history`` line, e.g. the times
+            that were written.
+
+    Raises:
+        KeyError: If ``variable`` is not in the file.
+    """
+    dataset.setncatts(metadata.global_attrs)
+    if metadata.history:
+        line = metadata.history + (f"; {history_detail}" if history_detail else "")
+        earlier = (
+            str(dataset.getncattr("history")) if "history" in dataset.ncattrs() else ""
+        )
+        dataset.setncattr("history", f"{earlier}\n{line}" if earlier else line)
+    if variable is not None:
+        dataset.variables[variable].setncatts(metadata.variable_attrs)
+    for name, attrs in metadata.coordinate_attrs.items():
+        if name in dataset.variables:
+            dataset.variables[name].setncatts(attrs)
 
 
 def cross_dim_names(halflevel: str, at_surface: bool = False) -> tuple[str, ...]:
@@ -710,6 +775,7 @@ class _CrossConfig:
     output_directory: Path
     append: bool
     reduction: _Reduction
+    describe: Optional[DescribeOutput] = None
 
 
 def _prepare_output_file(filename: Path, overwrite: bool, append: bool) -> bool:
@@ -749,6 +815,7 @@ def _open_output_file(
     reduction: _Reduction,
     verify: Callable[[Path], None],
     chunksizes: Optional[tuple[int, ...]] = None,
+    metadata: Optional[OutputMetadata] = None,
 ) -> Iterator[_NcFileWriter]:
     """Open an output file that only appears under its name once it is complete.
 
@@ -769,6 +836,8 @@ def _open_output_file(
         verify: Function that raises an exception if the file at the given path
             is wrong. It is called if ``reduction.verify`` is set.
         chunksizes: Chunk sizes of a new file, or None for the default.
+        metadata: Attributes written once the data are in the file, or None
+            for none. A file that got no new time keeps its attributes.
 
     Yields:
         Writer of the file.
@@ -791,6 +860,8 @@ def _open_output_file(
         )
         try:
             yield ncfile
+            if metadata is not None:
+                _write_file_metadata(ncfile, varname, metadata)
         finally:
             ncfile.close()
         if not appending:
@@ -800,6 +871,20 @@ def _open_output_file(
     finally:
         if not appending:
             path.unlink(missing_ok=True)
+
+
+def _write_file_metadata(
+    ncfile: _NcFileWriter, varname: str, metadata: OutputMetadata
+) -> None:
+    """Write the metadata of a file, with the times of this write in ``history``."""
+    times = np.ma.masked_invalid(
+        np.ma.asarray(ncfile.dimvar["time"][ncfile.n_existing :], dtype=np.float64)
+    ).compressed()
+    if times.size == 0:
+        return
+    action = "appended" if ncfile.appending else "converted"
+    detail = f"{action} times {times.min():g} to {times.max():g} s"
+    write_metadata(ncfile.ncfile, varname, metadata, detail)
 
 
 def _output_times(start_time: float, end_time: float, sample_time: float) -> np.ndarray:
@@ -852,6 +937,7 @@ def _convert_cross_section(variable: str, mode: str, cfg: _CrossConfig) -> None:
             dim[name] = range(sizes[name[0]])
             shape += (sizes[name[0]],)
 
+    metadata = None if cfg.describe is None else cfg.describe(variable, mode)
     raw_files: list[_RawFile] = []
     with _open_output_file(
         filename,
@@ -863,6 +949,7 @@ def _convert_cross_section(variable: str, mode: str, cfg: _CrossConfig) -> None:
         append=cfg.append,
         reduction=cfg.reduction,
         verify=lambda path: _verify_file(path, variable, raw_files, cfg),
+        metadata=metadata,
     ) as ncfile:
         for key, val in dim.items():
             if key != "time" and val == []:
@@ -973,6 +1060,7 @@ def convert_cross_sections(
     relative_threshold: Optional[float] = None,
     max_mass_loss: Optional[float] = None,
     remove_raw: bool = False,
+    describe: Optional[DescribeOutput] = None,
 ) -> list[Path]:
     """Convert binary cross-sections to one NetCDF file per variable and mode.
 
@@ -1032,6 +1120,11 @@ def convert_cross_sections(
             the cell height. It suits tracers, not variables of both signs.
         remove_raw: Remove the binary files of a variable once its NetCDF file
             is verified. The files stay if the NetCDF file exists already.
+        describe: Function that returns the attributes of the file of a
+            variable, such as
+            :meth:`microhh_processing_chain.metadata.CaseMetadata.describe`.
+            It has to be picklable. None writes files without units and
+            without a description of the run.
 
     Returns:
         NetCDF files that could not be written.
@@ -1108,6 +1201,7 @@ def convert_cross_sections(
         else Path(output_directory),
         append=append,
         reduction=reduction,
+        describe=describe,
     )
     reduction.check_bits(cfg.precision, cfg.grid)
     return _run_workers(_cross_section_worker, variables_list, cfg, nprocs)
@@ -1136,6 +1230,7 @@ class _FieldConfig:
     output_directory: Path
     append: bool
     reduction: _Reduction
+    describe: Optional[DescribeOutput] = None
 
 
 def _available_dump_times(directory: Path) -> set[int]:
@@ -1165,6 +1260,7 @@ def _convert_field(variable: str, cfg: _FieldConfig) -> None:
         x: range(cfg.itot),
     }
 
+    metadata = None if cfg.describe is None else cfg.describe(variable, None)
     raw_files: list[_RawFile] = []
     with _open_output_file(
         filename,
@@ -1176,6 +1272,7 @@ def _convert_field(variable: str, cfg: _FieldConfig) -> None:
         append=cfg.append,
         reduction=cfg.reduction,
         verify=lambda path: _verify_file(path, variable, raw_files, cfg),
+        metadata=metadata,
         chunksizes=(
             1,
             min(FIELD_CHUNK_LEVELS, cfg.kmax),
@@ -1274,6 +1371,7 @@ def convert_3d_fields(
     relative_threshold: Optional[float] = None,
     max_mass_loss: Optional[float] = None,
     remove_raw: bool = False,
+    describe: Optional[DescribeOutput] = None,
 ) -> list[Path]:
     """Convert binary 3D field dumps to one NetCDF file per variable.
 
@@ -1337,6 +1435,11 @@ def convert_3d_fields(
             is verified. Dumps at the times of a restart (with a
             ``time.<time>`` file) are kept, because MicroHH restarts from
             them. The files stay if the NetCDF file exists already.
+        describe: Function that returns the attributes of the file of a
+            variable, such as
+            :meth:`microhh_processing_chain.metadata.CaseMetadata.describe`.
+            It has to be picklable. None writes files without units and
+            without a description of the run.
 
     Returns:
         NetCDF files that could not be written.
@@ -1426,6 +1529,7 @@ def convert_3d_fields(
         else Path(output_directory),
         append=append,
         reduction=reduction,
+        describe=describe,
     )
     reduction.check_bits(cfg.precision, cfg.grid)
     return _run_workers(_field_worker, variables_list, cfg, nprocs)

@@ -7,6 +7,12 @@ With ``--append``, the output of a restarted run is added to the NetCDF files
 that exist already. The process exits with status 1 if a file could not be
 written, so a Slurm job running it fails.
 
+Every NetCDF file gets the units of its variable and the description of the
+case, the model and this package (:mod:`microhh_processing_chain.metadata`). A
+case with sources also gets ``<name>_sources.nc``, which describes them
+(:func:`write_sources_file`); an existing one is kept unless ``--overwrite`` is
+set.
+
 :func:`microhh_processing_chain.postprocessing.submit_output_conversion` writes
 and submits Slurm jobs that run this module.
 """
@@ -19,7 +25,9 @@ from pathlib import Path
 from typing import Optional
 
 import microhh_processing_chain.initialisation as init
+import microhh_processing_chain.metadata as metadata
 import microhh_processing_chain.postprocessing as post
+import microhh_processing_chain.sources as sources
 
 logger = logging.getLogger(__name__)
 
@@ -100,6 +108,60 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def write_sources_file(
+    case: init.Case,
+    output_directory: Optional[Path] = None,
+    overwrite: bool = False,
+) -> list[Path]:
+    """Write the sources file of a case next to its converted output.
+
+    The file holds :func:`sources.source_table` and the global attributes of
+    :mod:`metadata`, so that the NetCDF files of the tracers need no source
+    information of their own: a tracer file and the sources are joined by the
+    tracer name and the ``case_id``. ``ddeq.models.microhh.read_sources`` reads it as
+    the sources dataset of ``ddeq``.
+
+    Args:
+        case: Case whose sources are described.
+        output_directory: Directory of the file. Defaults to the case
+            directory.
+        overwrite: Replace an existing file. It is kept otherwise.
+
+    Returns:
+        The file if it could not be written, as a list; empty otherwise, also
+        for a case without sources.
+    """
+    if not sources.has_sources(case):
+        return []
+    path = sources.sources_file_path(case)
+    if output_directory is not None:
+        path = Path(output_directory, path.name)
+    if path.exists() and not overwrite:
+        logger.info("%s already exists. Skipping...", path)
+        return []
+    # The leading dot hides the file from the searches for output.
+    part = path.with_name(f".{path.name}.part")
+    try:
+        table = sources.source_table(case)
+        case_metadata = metadata.CaseMetadata.from_case(case)
+        table.attrs = {
+            **case_metadata.global_attrs,
+            "output_type": "sources",
+            "history": case_metadata.history,
+        }
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            table.to_netcdf(part)
+            part.replace(path)
+        finally:
+            part.unlink(missing_ok=True)
+    except Exception:
+        logger.exception("Failed to create %s", path)
+        return [path]
+    logger.info("Wrote the sources of %s to %s", case.full_name, path)
+    return []
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     """Convert the output of one case.
 
@@ -112,7 +174,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_args(argv)
 
     logger.info("Processing case: %s", args.directory)
-    post_processing = post.PostProcessing(init.read_case(args.directory))
+    case = init.read_case(args.directory)
+    post_processing = post.PostProcessing(case)
 
     failed = post_processing.create_3d_output(
         variables=_variable_list(args.vars_3d),
@@ -134,6 +197,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         output_directory=args.output_directory,
         append=args.append,
     )
+    failed += write_sources_file(case, args.output_directory, overwrite=args.overwrite)
 
     if failed:
         logger.error(
