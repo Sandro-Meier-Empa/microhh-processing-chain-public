@@ -1,3 +1,5 @@
+<img src="docs/logo.png" alt="MicroHH Processing Chain logo" width="140">
+
 # MicroHH Processing Chain
 
 `microhh_processing_chain` contains preprocessing, postprocessing, and utility code for MicroHH simulation workflows. The model can be found [here](https://github.com/microhh/microhh) and the model documentation [here](https://microhh.readthedocs.io/en/latest/).
